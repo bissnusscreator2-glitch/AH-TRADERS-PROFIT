@@ -44,6 +44,12 @@ import { apiFetch, getAuthHeaders } from '../lib/api';
 import { APP_THEME_CHANGE_EVENT, loadAppThemeMode, type AppThemeMode } from '../lib/appTheme';
 import { playMessageChime } from '../lib/ringtoneEngine';
 import {
+  enableBackgroundWebPush,
+  getPushStatusState,
+  sendTestPushNotification,
+  type PushStatusState,
+} from '../lib/pushNotifications';
+import {
   extensionForAudioMime,
   finalizeRecordedVoiceBlob,
   formatAudioDuration,
@@ -116,6 +122,20 @@ interface NormalChatAttachment {
   privateUrl: string;
 }
 
+interface NormalChatCallMeta {
+  mode: 'VOICE' | 'VIDEO';
+  status: 'COMPLETED' | 'MISSED' | 'DECLINED' | 'NO_ANSWER';
+  durationSec: number;
+  callerId: string;
+}
+
+interface NormalChatCallStats {
+  totalCalls: number;
+  completedCalls: number;
+  missedCalls: number;
+  totalDurationSec: number;
+}
+
 interface NormalChatMessage {
   id: string;
   conversationId: string;
@@ -124,6 +144,7 @@ interface NormalChatMessage {
   senderDisplayName: string;
   senderAvatarUrl: string;
   content: string;
+  callMeta?: NormalChatCallMeta;
   attachments: NormalChatAttachment[];
   replyToId?: string | null;
   replyToPreview?: string | null;
@@ -158,6 +179,13 @@ interface NormalChatConversation {
   description?: string;
   displayTitle: string;
   displayAvatarUrl: string;
+  isOfficial?: boolean;
+  locked?: boolean;
+  isPaid?: boolean;
+  paidPriceLabel?: string;
+  hasPaidAccess?: boolean;
+  canSend?: boolean;
+  callStats?: NormalChatCallStats;
   memberIds: string[];
   adminIds: string[];
   ownerId?: string;
@@ -327,6 +355,9 @@ export default function NormalChatView({
   const [showGroupMembers, setShowGroupMembers] = useState(false);
   const [showInChatSearch, setShowInChatSearch] = useState(false);
   const [inChatSearch, setInChatSearch] = useState('');
+  const [pushStatus, setPushStatus] = useState<PushStatusState | null>(null);
+  const [enablingPush, setEnablingPush] = useState(false);
+  const [pushBannerDismissed, setPushBannerDismissed] = useState(false);
 
   // Message editing, reacting, forwarding, and @mentions
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
@@ -364,6 +395,19 @@ export default function NormalChatView({
 
   const [lightboxMedia, setLightboxMedia] = useState<{ url: string; name: string } | null>(null);
   const [downloadingMediaId, setDownloadingMediaId] = useState<string | null>(null);
+  const [downloadProgressById, setDownloadProgressById] = useState<Record<string, number>>({});
+  const [downloadedMediaIds, setDownloadedMediaIds] = useState<Set<string>>(() => {
+    try {
+      const raw = localStorage.getItem('ah_chat_downloaded_media_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return new Set(parsed.map((x) => String(x)));
+      }
+    } catch {
+      // ignore storage failure
+    }
+    return new Set();
+  });
   const [uploadingVoice, setUploadingVoice] = useState(false);
   const [statusModalList, setStatusModalList] = useState<ClientUserStatus[] | null>(null);
 
@@ -394,7 +438,10 @@ export default function NormalChatView({
 
   const handleDownloadMedia = useCallback(async (url: string, fileName: string, id?: string) => {
     if (!url) return;
-    if (id) setDownloadingMediaId(id);
+    if (id) {
+      setDownloadingMediaId(id);
+      setDownloadProgressById((prev) => ({ ...prev, [id]: 2 }));
+    }
     setErrorMsg('');
     try {
       const targetUrl = url.includes('download=') ? url : `${url}${url.includes('?') ? '&' : '?'}download=1`;
@@ -406,7 +453,32 @@ export default function NormalChatView({
       if (!resp.ok) {
         throw new Error(`Download failed (${resp.status}). Dobara try karein.`);
       }
-      const blob = await resp.blob();
+      let blob: Blob;
+      const totalBytes = Number(resp.headers.get('content-length') || 0);
+      if (resp.body && typeof resp.body.getReader === 'function') {
+        const reader = resp.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let received = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            chunks.push(value);
+            received += value.byteLength;
+            if (id) {
+              const pct = totalBytes > 0
+                ? Math.min(99, Math.max(5, Math.round((received / totalBytes) * 100)))
+                : Math.min(92, 10 + Math.round(received / 16384));
+              setDownloadProgressById((prev) => ({ ...prev, [id]: pct }));
+            }
+          }
+        }
+        if (id) setDownloadProgressById((prev) => ({ ...prev, [id]: 100 }));
+        blob = new Blob(chunks as BlobPart[], { type: resp.headers.get('content-type') || 'application/octet-stream' });
+      } else {
+        blob = await resp.blob();
+        if (id) setDownloadProgressById((prev) => ({ ...prev, [id]: 100 }));
+      }
       if (!blob || blob.size === 0) {
         throw new Error('File khali hai ya load nahi hui.');
       }
@@ -418,12 +490,32 @@ export default function NormalChatView({
       a.click();
       a.remove();
       window.setTimeout(() => URL.revokeObjectURL(objUrl), 1500);
+      if (id) {
+        await new Promise((r) => window.setTimeout(r, 260));
+        setDownloadedMediaIds((prev) => {
+          const next = new Set(prev);
+          next.add(id);
+          try {
+            localStorage.setItem('ah_chat_downloaded_media_v1', JSON.stringify(Array.from(next).slice(-500)));
+          } catch {
+            // ignore storage quota errors
+          }
+          return next;
+        });
+      }
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : 'Download nahi ho saka. Dobara try karein.'
       );
     } finally {
-      if (id) setDownloadingMediaId(null);
+      if (id) {
+        setDownloadingMediaId(null);
+        setDownloadProgressById((prev) => {
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+      }
     }
   }, []);
 
@@ -667,6 +759,29 @@ export default function NormalChatView({
       window.removeEventListener('focus', handleActivity);
     };
   }, [currentTraderId, loadBootstrap, loadConversationMessages, loadStatusFeed, sendWsMessage]);
+
+  useEffect(() => {
+    let active = true;
+    const refreshPush = async () => {
+      const st = await getPushStatusState();
+      if (!active) return;
+      if (st.supported && st.permission === 'granted' && !st.subscribed) {
+        const synced = await enableBackgroundWebPush();
+        if (active) setPushStatus(synced);
+        return;
+      }
+      setPushStatus(st);
+    };
+    void refreshPush();
+    const onVis = () => {
+      if (!document.hidden) void refreshPush();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      active = false;
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, []);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -1285,10 +1400,12 @@ export default function NormalChatView({
     if (!activeConv) return false;
     if (bootstrap?.access.muted && !isAdmin) return false;
     if (activeConv.type !== 'GROUP' || isAdmin) return true;
+    if (activeConv.hasPaidAccess === false) return false;
     if (myGroupRole === 'RESTRICTED') return false;
+    const isAdminOrOwner = myGroupRole === 'OWNER' || myGroupRole === 'ADMIN';
+    if (activeConv.locked && !isAdminOrOwner) return false;
     const settings = activeConv.settings;
     if (!settings) return true;
-    const isAdminOrOwner = myGroupRole === 'OWNER' || myGroupRole === 'ADMIN';
     if (settings.sendMode === 'ADMINS_ONLY' && !isAdminOrOwner) return false;
     if (
       settings.sendMode === 'SELECTED_MEMBERS' &&
@@ -1414,6 +1531,55 @@ export default function NormalChatView({
             </button>
           </div>
         </div>
+
+        {pushStatus?.supported && !pushStatus.subscribed && !pushBannerDismissed && (
+          <div className="mx-2.5 mt-2 rounded-lg border border-[#D4AF37]/45 bg-[#D4AF37]/10 px-2.5 py-2 flex items-start justify-between gap-2 shrink-0">
+            <div className="min-w-0">
+              <div className="text-[11px] font-bold text-[#F5D76E] flex items-center gap-1.5">
+                <Bell className="w-3.5 h-3.5 shrink-0" />
+                <span>Background Call Alerts OFF</span>
+              </div>
+              <div className="text-[10px] text-[#C8C0AF] mt-0.5 leading-snug">
+                {pushStatus.permission === 'denied'
+                  ? 'Browser lock icon → Notifications Allow karein taake app band/lock par call aaye.'
+                  : 'App band ya screen lock hone par call popup pane ke liye Enable karein.'}
+              </div>
+              {pushStatus.error && (
+                <div className="text-[10px] text-[#FF6B77] mt-0.5">{pushStatus.error}</div>
+              )}
+              {pushStatus.permission !== 'denied' && (
+                <button
+                  type="button"
+                  disabled={enablingPush}
+                  onClick={async () => {
+                    setEnablingPush(true);
+                    try {
+                      const next = await enableBackgroundWebPush();
+                      setPushStatus(next);
+                      if (next.subscribed) {
+                        setNoticeMsg('Background Call Alerts ON! Closed-app calls enabled on this device.');
+                        void sendTestPushNotification().catch(() => undefined);
+                      }
+                    } finally {
+                      setEnablingPush(false);
+                    }
+                  }}
+                  className="mt-1.5 h-7 px-2.5 rounded-md bg-gradient-to-r from-[#D4AF37] to-[#F5D76E] text-[#050505] font-bold text-[10px] cursor-pointer disabled:opacity-60"
+                >
+                  {enablingPush ? 'Enabling...' : 'Enable Call Alerts'}
+                </button>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setPushBannerDismissed(true)}
+              aria-label="Dismiss alert"
+              className="text-[#A6A6A6] hover:text-[#F5F5F5] cursor-pointer p-0.5 shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
 
         {/* Left Navigation Tabs */}
         <div className="grid grid-cols-3 border-b border-[#302719] text-xs font-mono shrink-0">
@@ -1696,12 +1862,27 @@ export default function NormalChatView({
                 >
                   <div className="text-xs sm:text-sm font-semibold text-[#F5F5F5] truncate flex items-center gap-1.5">
                     <span className="truncate">{activeConv.displayTitle}</span>
-                    {activeConv.type === 'GROUP' && activeConv.settings?.privacy === 'PUBLIC' && (
+                    {activeConv.type === 'GROUP' && activeConv.isOfficial && (
+                      <span title="Official AH TRADING Group" className="px-1 py-0.2 rounded bg-[#D4AF37]/20 text-[#F5D76E] text-[9px] font-mono font-bold shrink-0">
+                        OFFICIAL
+                      </span>
+                    )}
+                    {activeConv.type === 'GROUP' && activeConv.isPaid && (
+                      <span title="Paid Group" className="px-1 py-0.2 rounded bg-[#F59E0B]/20 text-[#FBBF24] text-[9px] font-mono font-bold shrink-0">
+                        PAID
+                      </span>
+                    )}
+                    {activeConv.type === 'GROUP' && activeConv.locked && (
+                      <span title="Group Locked by Admin" className="inline-flex shrink-0">
+                        <Lock className="w-3 h-3 text-[#FF4D5A]" />
+                      </span>
+                    )}
+                    {activeConv.type === 'GROUP' && !activeConv.locked && activeConv.settings?.privacy === 'PUBLIC' && (
                       <span title="Public Group" className="inline-flex shrink-0">
                         <Globe className="w-3 h-3 text-[#00D68F]" />
                       </span>
                     )}
-                    {activeConv.type === 'GROUP' && activeConv.settings?.privacy === 'PRIVATE' && (
+                    {activeConv.type === 'GROUP' && !activeConv.locked && activeConv.settings?.privacy === 'PRIVATE' && (
                       <span title="Private Group" className="inline-flex shrink-0">
                         <Lock className="w-3 h-3 text-[#A6A6A6]" />
                       </span>
@@ -1711,7 +1892,17 @@ export default function NormalChatView({
                     {typingByConv[activeConv.id] ? (
                       <span className="text-[#00D68F]">{typingByConv[activeConv.id]}</span>
                     ) : activeConv.type === 'DM' ? (
-                      `${activeConv.peer?.ahUid || ''} · ${fmtLastSeen(activeConv.peer?.presence)}`
+                      <>
+                        {`${activeConv.peer?.ahUid || ''} · ${fmtLastSeen(activeConv.peer?.presence)}`}
+                        {activeConv.callStats && activeConv.callStats.totalCalls > 0 && (
+                          <span className="text-[#F5D76E]">
+                            {` · ${activeConv.callStats.totalCalls} call${activeConv.callStats.totalCalls === 1 ? '' : 's'}`}
+                            {activeConv.callStats.totalDurationSec > 0
+                              ? ` (${formatAudioDuration(activeConv.callStats.totalDurationSec)})`
+                              : ''}
+                          </span>
+                        )}
+                      </>
                     ) : (
                       `${activeConv.members.length} members · ${activeConv.members.filter((m) => m.presence.status === 'ONLINE').length} online`
                     )}
@@ -1720,7 +1911,7 @@ export default function NormalChatView({
               </div>
 
               <div className="flex items-center gap-1.5 shrink-0">
-                {/* 1-on-1 Direct Voice & Video Call Controls (DMs only!) */}
+                {/* 1-on-1 Direct Voice & Video Call Controls (DMs) */}
                 {activeConv.type === 'DM' && activeConv.peer && onStartDirectCall && (
                   <>
                     <button
@@ -1756,6 +1947,42 @@ export default function NormalChatView({
                         )
                       }
                       title="Start 1-on-1 Video Call"
+                      className="h-8 px-2.5 rounded-lg border border-[#302719] bg-[#050505] hover:border-[#D4AF37] text-[#F5D76E] text-[11px] font-mono inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Video className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">Video</span>
+                    </button>
+                  </>
+                )}
+
+                {/* Group Voice & Video Call Controls (opens live meeting room) */}
+                {activeConv.type === 'GROUP' && activeConv.hasPaidAccess !== false && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        window.dispatchEvent(
+                          new CustomEvent('ah:open-group-call', {
+                            detail: { mode: 'VOICE', conversationId: activeConv.id, title: activeConv.displayTitle },
+                          })
+                        )
+                      }
+                      title="Start Group Voice Call"
+                      className="h-8 px-2.5 rounded-lg border border-[#302719] bg-[#050505] hover:border-[#00D68F] text-[#00D68F] text-[11px] font-mono inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Phone className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">Call</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        window.dispatchEvent(
+                          new CustomEvent('ah:open-group-call', {
+                            detail: { mode: 'VIDEO', conversationId: activeConv.id, title: activeConv.displayTitle },
+                          })
+                        )
+                      }
+                      title="Start Group Video Call"
                       className="h-8 px-2.5 rounded-lg border border-[#302719] bg-[#050505] hover:border-[#D4AF37] text-[#F5D76E] text-[11px] font-mono inline-flex items-center gap-1 cursor-pointer"
                     >
                       <Video className="w-3.5 h-3.5" />
@@ -1891,6 +2118,49 @@ export default function NormalChatView({
                   const reactionEntries = Object.entries(m.reactions || {}).filter(([, arr]) => Array.isArray(arr) && arr.length > 0);
                   const canDeleteThis = !m.deletedAt && (isMine || isAdmin || canManageGroup);
 
+                  if (m.callMeta && !m.deletedAt) {
+                    const isCompleted = m.callMeta.status === 'COMPLETED';
+                    const isVideo = m.callMeta.mode === 'VIDEO';
+                    const statusColor = isCompleted ? 'text-[#00D68F] border-[#00D68F]/35 bg-[#081A12]' : 'text-[#FF4D5A] border-[#FF4D5A]/35 bg-[#1B0A0C]';
+                    const IconComp = isVideo ? Video : Phone;
+                    return (
+                      <div key={m.id} className="flex justify-center my-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (activeConv.type === 'DM' && activeConv.peer && onStartDirectCall) {
+                              onStartDirectCall(
+                                {
+                                  traderId: activeConv.peer.traderId,
+                                  displayName: activeConv.peer.displayName,
+                                  ahUid: activeConv.peer.ahUid,
+                                  avatarUrl: activeConv.peer.avatarUrl,
+                                },
+                                m.callMeta!.mode
+                              );
+                            }
+                          }}
+                          title="Tap to call back"
+                          className={`inline-flex items-center gap-2.5 px-3.5 py-2 rounded-full border text-[11px] font-mono cursor-pointer transition-opacity hover:opacity-90 ${statusColor}`}
+                        >
+                          <IconComp className="w-3.5 h-3.5 shrink-0" />
+                          <span className="font-semibold">
+                            {isCompleted
+                              ? `${isVideo ? 'Video Call' : 'Voice Call'} · ${formatAudioDuration(m.callMeta.durationSec)}`
+                              : m.callMeta.status === 'DECLINED'
+                              ? `Declined ${isVideo ? 'Video' : 'Voice'} Call`
+                              : m.callMeta.status === 'NO_ANSWER'
+                              ? `No answer · ${isVideo ? 'Video' : 'Voice'} Call`
+                              : `Missed ${isVideo ? 'Video' : 'Voice'} Call`}
+                          </span>
+                          <span className="text-[9px] text-[#A6A6A6]">
+                            {new Date(m.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                          </span>
+                        </button>
+                      </div>
+                    );
+                  }
+
                   return (
                     <div key={m.id} className={`flex flex-col ${isMine ? 'items-end' : 'items-start'}`}>
                       <div
@@ -1969,49 +2239,121 @@ export default function NormalChatView({
                             const isRealVideo = att.kind === 'VIDEO' && !isVoiceLike;
                             return (
                             <div key={att.id} className="pt-1 space-y-1">
-                              {att.kind === 'IMAGE' && (
-                                <div className="relative group inline-block max-w-full">
-                                  <img
-                                    src={att.privateUrl}
-                                    alt={att.originalName}
-                                    onClick={() => setLightboxMedia({ url: att.privateUrl, name: att.originalName || 'photo.jpg' })}
-                                    className="max-h-64 rounded-lg cursor-zoom-in object-contain"
-                                  />
-                                  <button
-                                    type="button"
-                                    disabled={downloadingMediaId === att.id}
-                                    onClick={() => void handleDownloadMedia(att.privateUrl, att.originalName || 'photo.jpg', att.id)}
-                                    title="Download photo"
-                                    className="absolute bottom-2 right-2 px-2 py-1 rounded-md bg-black/75 hover:bg-[#D4AF37] text-[#F5D76E] hover:text-[#050505] border border-[#D4AF37]/60 text-[10px] font-mono font-bold inline-flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-60"
-                                  >
-                                    <Download className="w-3 h-3" />
-                                    <span>{downloadingMediaId === att.id ? 'Saving...' : 'Download'}</span>
-                                  </button>
-                                </div>
-                              )}
-                              {isRealVideo && (
-                                <div className="space-y-1 max-w-full">
-                                  <video
-                                    src={att.privateUrl}
-                                    controls
-                                    playsInline
-                                    preload="metadata"
-                                    className="max-h-64 max-w-full rounded-lg bg-black"
-                                  />
-                                  <div className="flex items-center justify-between gap-2 text-[10px] font-mono">
-                                    <span className="text-[#A6A6A6] truncate max-w-[180px]">{att.originalName}</span>
-                                    <button
-                                      type="button"
-                                      disabled={downloadingMediaId === att.id}
-                                      onClick={() => void handleDownloadMedia(att.privateUrl, att.originalName || 'video.mp4', att.id)}
-                                      className="px-2 py-0.5 rounded border border-[#D4AF37]/60 bg-black/50 hover:bg-[#D4AF37] text-[#F5D76E] hover:text-[#050505] font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-60"
-                                    >
-                                      <Download className="w-3 h-3" />
-                                      <span>{downloadingMediaId === att.id ? 'Saving...' : 'Download Video'}</span>
-                                    </button>
+                              {att.kind === 'IMAGE' && (() => {
+                                const isDownloading = downloadingMediaId === att.id;
+                                const pct = downloadProgressById[att.id] ?? 0;
+                                const alreadyDownloaded = downloadedMediaIds.has(att.id);
+                                const showDownloadBtn = !isMine && !alreadyDownloaded;
+                                const r = 15;
+                                const circ = 2 * Math.PI * r;
+                                const dashOffset = circ * (1 - pct / 100);
+                                return (
+                                  <div className="relative group inline-block max-w-full">
+                                    <img
+                                      src={att.privateUrl}
+                                      alt={att.originalName}
+                                      onClick={() => setLightboxMedia({ url: att.privateUrl, name: att.originalName || 'photo.jpg' })}
+                                      className="max-h-64 rounded-lg cursor-zoom-in object-contain"
+                                    />
+                                    {showDownloadBtn && (
+                                      <button
+                                        type="button"
+                                        disabled={isDownloading}
+                                        onClick={() => void handleDownloadMedia(att.privateUrl, att.originalName || 'photo.jpg', att.id)}
+                                        aria-label="Download photo"
+                                        title={isDownloading ? `${pct}%` : 'Download'}
+                                        className="absolute bottom-2 right-2 w-9 h-9 rounded-full bg-black/80 hover:bg-black/95 border border-[#D4AF37]/70 text-[#F5D76E] flex items-center justify-center cursor-pointer transition-all shadow-lg disabled:opacity-95"
+                                      >
+                                        {isDownloading ? (
+                                          <svg className="w-9 h-9 -rotate-90" viewBox="0 0 36 36">
+                                            <circle cx="18" cy="18" r={r} fill="none" stroke="rgba(212,175,55,0.22)" strokeWidth="2.5" />
+                                            <circle
+                                              cx="18"
+                                              cy="18"
+                                              r={r}
+                                              fill="none"
+                                              stroke="#F5D76E"
+                                              strokeWidth="2.5"
+                                              strokeLinecap="round"
+                                              strokeDasharray={circ}
+                                              strokeDashoffset={dashOffset}
+                                            />
+                                            <text
+                                              x="18"
+                                              y="21"
+                                              textAnchor="middle"
+                                              transform="rotate(90 18 18)"
+                                              className="fill-[#F5D76E] font-mono text-[8px] font-bold"
+                                            >
+                                              {pct}%
+                                            </text>
+                                          </svg>
+                                        ) : (
+                                          <Download className="w-4 h-4" />
+                                        )}
+                                      </button>
+                                    )}
                                   </div>
-                                </div>
-                              )}
+                                );
+                              })()}
+                              {isRealVideo && (() => {
+                                const isDownloading = downloadingMediaId === att.id;
+                                const pct = downloadProgressById[att.id] ?? 0;
+                                const alreadyDownloaded = downloadedMediaIds.has(att.id);
+                                const showDownloadBtn = !isMine && !alreadyDownloaded;
+                                const r = 15;
+                                const circ = 2 * Math.PI * r;
+                                const dashOffset = circ * (1 - pct / 100);
+                                return (
+                                  <div className="relative max-w-full">
+                                    <video
+                                      src={att.privateUrl}
+                                      controls
+                                      playsInline
+                                      preload="metadata"
+                                      className="max-h-64 max-w-full rounded-lg bg-black"
+                                    />
+                                    {showDownloadBtn && (
+                                      <button
+                                        type="button"
+                                        disabled={isDownloading}
+                                        onClick={() => void handleDownloadMedia(att.privateUrl, att.originalName || 'video.mp4', att.id)}
+                                        aria-label="Download video"
+                                        title={isDownloading ? `${pct}%` : 'Download'}
+                                        className="absolute top-2 right-2 w-9 h-9 rounded-full bg-black/80 hover:bg-black/95 border border-[#D4AF37]/70 text-[#F5D76E] flex items-center justify-center cursor-pointer transition-all shadow-lg disabled:opacity-95"
+                                      >
+                                        {isDownloading ? (
+                                          <svg className="w-9 h-9 -rotate-90" viewBox="0 0 36 36">
+                                            <circle cx="18" cy="18" r={r} fill="none" stroke="rgba(212,175,55,0.22)" strokeWidth="2.5" />
+                                            <circle
+                                              cx="18"
+                                              cy="18"
+                                              r={r}
+                                              fill="none"
+                                              stroke="#F5D76E"
+                                              strokeWidth="2.5"
+                                              strokeLinecap="round"
+                                              strokeDasharray={circ}
+                                              strokeDashoffset={dashOffset}
+                                            />
+                                            <text
+                                              x="18"
+                                              y="21"
+                                              textAnchor="middle"
+                                              transform="rotate(90 18 18)"
+                                              className="fill-[#F5D76E] font-mono text-[8px] font-bold"
+                                            >
+                                              {pct}%
+                                            </text>
+                                          </svg>
+                                        ) : (
+                                          <Download className="w-4 h-4" />
+                                        )}
+                                      </button>
+                                    )}
+                                  </div>
+                                );
+                              })()}
                               {isVoiceLike && (
                                 <VoiceMessagePlayer
                                   src={att.privateUrl}
@@ -2241,6 +2583,12 @@ export default function NormalChatView({
               <div className="px-4 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t border-[#302719] bg-[#0D0D0D] text-center text-xs font-mono text-[#A6A6A6] shrink-0">
                 {bootstrap?.access.muted && !isAdmin
                   ? 'You are muted by Admin.'
+                  : activeConv.hasPaidAccess === false
+                  ? activeConv.paidPriceLabel
+                    ? `This is a paid group (${activeConv.paidPriceLabel}). Contact Admin to unlock access.`
+                    : 'This is a paid group. Contact Admin to unlock access.'
+                  : activeConv.locked && myGroupRole !== 'OWNER' && myGroupRole !== 'ADMIN'
+                  ? 'This group is currently locked by Admin.'
                   : myGroupRole === 'RESTRICTED'
                   ? 'You are currently restricted from sending messages in this group.'
                   : activeConv.settings?.sendMode === 'ADMINS_ONLY'

@@ -9,7 +9,6 @@ import {
   ChevronLeft,
   ChevronRight,
   Cpu,
-  Crown,
   Database,
   Flame,
   Gauge,
@@ -38,7 +37,6 @@ export type SidebarTabId =
   | 'analysis'
   | 'signals'
   | 'chat'
-  | 'vipchat'
   | 'vip'
   | 'profile'
   | 'calendar'
@@ -93,7 +91,6 @@ export default function TerminalSidebar({
     { id: 'analysis', label: 'AI Analysis', icon: Sparkles },
     { id: 'signals', label: 'Trading Signals', icon: Activity, badge: activeSignalsCount || undefined },
     { id: 'chat', label: 'CHAT', icon: MessageSquare, badge: unreadChatCount || undefined },
-    { id: 'vipchat', label: 'VIP CHAT', icon: Crown },
     { id: 'vip', label: 'TRADERS', icon: Sparkles },
     { id: 'profile', label: 'YOUR PROFILE', icon: User },
     { id: 'calendar', label: 'Economic Calendar', icon: CalendarClock },

@@ -155,7 +155,7 @@ export default function DirectCallOverlay({ currentUserId, sendWsMessage }: Dire
         | 'call:rtc_answer'
         | 'call:rtc_ice',
       payload: Record<string, unknown>
-    ): Promise<{ ok: boolean; busy?: boolean; wsDelivered?: number }> => {
+    ): Promise<{ ok: boolean; busy?: boolean; wsDelivered?: number; pushSubsCount?: number }> => {
       const normalized: Record<string, unknown> = { ...payload };
       if ((type === 'call:rtc_offer' || type === 'call:rtc_answer') && normalized.sdp) {
         const s = normalized.sdp as RTCSessionDescription | RTCSessionDescriptionInit | string;
@@ -170,11 +170,19 @@ export default function DirectCallOverlay({ currentUserId, sendWsMessage }: Dire
         return { ok: true, wsDelivered: 1 };
       }
       try {
-        const res = await apiFetch<{ ok?: boolean; busy?: boolean; wsDelivered?: number }>('/api/direct-call/signal', {
-          method: 'POST',
-          body: JSON.stringify({ type, payload: normalized }),
-        });
-        return { ok: Boolean(res?.ok), busy: Boolean(res?.busy), wsDelivered: res?.wsDelivered };
+        const res = await apiFetch<{ ok?: boolean; busy?: boolean; wsDelivered?: number; pushSubsCount?: number }>(
+          '/api/direct-call/signal',
+          {
+            method: 'POST',
+            body: JSON.stringify({ type, payload: normalized }),
+          }
+        );
+        return {
+          ok: Boolean(res?.ok),
+          busy: Boolean(res?.busy),
+          wsDelivered: res?.wsDelivered,
+          pushSubsCount: res?.pushSubsCount,
+        };
       } catch (err) {
         const msg = err instanceof Error ? err.message : '';
         if (/busy/i.test(msg)) return { ok: false, busy: true };
@@ -786,10 +794,12 @@ export default function DirectCallOverlay({ currentUserId, sendWsMessage }: Dire
           return;
         }
         if (invRes.wsDelivered === 0) {
+          const note =
+            invRes.pushSubsCount && invRes.pushSubsCount > 0
+              ? 'Ringing (push alert sent to device)...'
+              : 'User offline — unke device par Call Alerts OFF hain';
           setCall((prev) =>
-            prev && prev.callId === callId && prev.phase === 'OUTGOING'
-              ? { ...prev, statusNote: 'Ringing (push notification sent)...' }
-              : prev
+            prev && prev.callId === callId && prev.phase === 'OUTGOING' ? { ...prev, statusNote: note } : prev
           );
         }
         ringTimerRef.current = window.setTimeout(() => {

@@ -22,6 +22,7 @@ import {
 import { sendPushToTrader } from './pushService.ts';
 import {
   NORMAL_CHAT_MEDIA_DIR,
+  OFFICIAL_GROUP_ID,
   addGroupJoinRequest,
   addMembersToGroup,
   appendNormalChatMessage,
@@ -29,9 +30,11 @@ import {
   deleteGroupConversation,
   deleteNormalChatMessage,
   editNormalChatMessage,
+  ensureOfficialGroupAndMember,
   findMessageByAttachmentId,
   generateGroupInviteLink,
   getConversationById,
+  getDmCallStats,
   getGroupByInviteCode,
   getMemberGroupRole,
   getMessageById,
@@ -40,6 +43,7 @@ import {
   getOrCreateDmConversation,
   getUnreadCountForUser,
   getUserChatRestriction,
+  hasGroupPaidAccess,
   isGroupOwner,
   isGroupOwnerOrAdmin,
   listAllChatRestrictions,
@@ -57,6 +61,7 @@ import {
   setUserChatRestriction,
   setUserGroupNotificationMode,
   toggleNormalChatReaction,
+  updateGroupAdminControls,
   updateGroupDetailsAndSettings,
   updateGroupMemberRole,
   updateNormalChatConfig,
@@ -229,15 +234,47 @@ function enrichConversation(
         }))
       : [];
 
+  const viewerProf = getUserProfile(viewerId);
+  const viewerAcct = getTraderAccountById(viewerId);
+  const viewerAhUid = viewerProf.ahUid || viewerAcct?.ahUid || '';
+  const hasPaidAccess = isGroup
+    ? hasGroupPaidAccess(conv, viewerId, viewerAhUid, isPlatformAdmin)
+    : true;
+  const locked = isGroup ? Boolean(conv.locked) : false;
+  const canSendInGroup = isGroup
+    ? isPlatformAdmin ||
+      (hasPaidAccess &&
+        !locked &&
+        myRole !== 'RESTRICTED' &&
+        (settings?.sendMode === 'EVERYONE' ||
+          canManage ||
+          (settings?.sendMode === 'SELECTED_MEMBERS' &&
+            Boolean(settings.allowedSenderIds.includes(viewerId)))))
+    : true;
+
   return {
     ...conv,
     displayTitle: conv.type === 'DM' ? (peer?.displayName || 'Trader') : conv.title,
-    displayAvatarUrl: conv.type === 'DM' ? (peer?.avatarUrl || '') : (conv.avatarUrl || ''),
+    displayAvatarUrl:
+      conv.type === 'DM'
+        ? peer?.avatarUrl || ''
+        : conv.avatarUrl || (conv.isOfficial || conv.id === OFFICIAL_GROUP_ID ? '/pwa-192x192.png' : ''),
     peer,
     members,
     unreadCount: getUnreadCountForUser(conv.id, viewerId),
+    ...(conv.type === 'DM'
+      ? {
+          callStats: getDmCallStats(conv.id),
+        }
+      : {}),
     ...(isGroup
       ? {
+          isOfficial: Boolean(conv.isOfficial || conv.id === OFFICIAL_GROUP_ID),
+          locked,
+          isPaid: Boolean(conv.isPaid),
+          paidPriceLabel: conv.paidPriceLabel || '',
+          hasPaidAccess,
+          canSend: canSendInGroup,
           ownerId: conv.ownerId || conv.createdBy,
           restrictedMemberIds: conv.restrictedMemberIds || [],
           settings,
@@ -304,14 +341,30 @@ export function registerNormalChatRoutes(app: Express, deps: NormalChatRoutesDep
     if (input.conv.type !== 'GROUP') return { ok: true };
     if (input.isPlatformAdmin) return { ok: true };
 
+    const senderProf = getUserProfile(input.senderId);
+    const senderAcct = getTraderAccountById(input.senderId);
+    const senderAhUid = senderProf.ahUid || senderAcct?.ahUid || '';
+    if (!hasGroupPaidAccess(input.conv, input.senderId, senderAhUid, false)) {
+      return {
+        ok: false,
+        error: input.conv.paidPriceLabel
+          ? `This is a paid group (${input.conv.paidPriceLabel}). Contact Admin to unlock access.`
+          : 'This is a paid group. Contact Admin to unlock access.',
+      };
+    }
+
     const role = getMemberGroupRole(input.conv, input.senderId);
     if (!role) return { ok: false, error: 'You are not a member of this group.' };
     if (role === 'RESTRICTED') {
       return { ok: false, error: 'You are currently restricted from sending messages in this group.' };
     }
 
-    const settings = normalizeGroupSettings(input.conv.settings);
     const isAdminOrOwner = role === 'OWNER' || role === 'ADMIN';
+    if (input.conv.locked && !isAdminOrOwner) {
+      return { ok: false, error: 'This group is currently locked by Admin. Only admins can send messages.' };
+    }
+
+    const settings = normalizeGroupSettings(input.conv.settings);
 
     if (settings.sendMode === 'ADMINS_ONLY' && !isAdminOrOwner) {
       return { ok: false, error: 'Only group admins and the owner can message in this group.' };
@@ -398,13 +451,19 @@ export function registerNormalChatRoutes(app: Express, deps: NormalChatRoutesDep
       setScopedMediaCookie(req, res);
     }
 
+    const allTraderAccounts = listTraderAccounts();
+    ensureOfficialGroupAndMember(
+      viewerId,
+      allTraderAccounts.map((a) => a.traderId)
+    );
+
     const statusMap = getLatestStatusSummaryMap(viewerId, isAdmin);
     const conversations = gate.ok
       ? listConversationsForUser(viewerId).map((c) => enrichConversation(c, viewerId, statusMap, isAdmin))
       : [];
 
     const allUsers = gate.ok
-      ? listTraderAccounts()
+      ? allTraderAccounts
           .filter((a) => a.traderId !== viewerId)
           .map((a) => buildPublicUserSummary(a.traderId, statusMap))
           .sort((a, b) => {
@@ -921,6 +980,10 @@ export function registerNormalChatRoutes(app: Express, deps: NormalChatRoutesDep
       res.status(404).json({ error: 'Group not found.' });
       return;
     }
+    if (conv.id === OFFICIAL_GROUP_ID || conv.isOfficial) {
+      res.status(400).json({ error: 'The official AH TRADING group cannot be deleted.' });
+      return;
+    }
     if (!isGroupOwner(conv, viewerId, isAdmin)) {
       res.status(403).json({ error: 'Only the group owner can delete this group.' });
       return;
@@ -997,6 +1060,20 @@ export function registerNormalChatRoutes(app: Express, deps: NormalChatRoutesDep
     }
     if (!isAdmin && !conv.memberIds.includes(viewerId)) {
       res.status(403).json({ error: 'You are not a participant in this conversation.' });
+      return;
+    }
+
+    const viewerProf = getUserProfile(viewerId);
+    const viewerAcct = getTraderAccountById(viewerId);
+    const viewerAhUid = viewerProf.ahUid || viewerAcct?.ahUid || '';
+    if (conv.type === 'GROUP' && !hasGroupPaidAccess(conv, viewerId, viewerAhUid, isAdmin)) {
+      const statusMap = getLatestStatusSummaryMap(viewerId, isAdmin);
+      res.json({
+        ok: true,
+        paidLocked: true,
+        conversation: enrichConversation(conv, viewerId, statusMap, isAdmin),
+        messages: [],
+      });
       return;
     }
 
@@ -1397,29 +1474,239 @@ export function registerNormalChatRoutes(app: Express, deps: NormalChatRoutesDep
   });
 
   // =========================================================================
-  // ADMIN NORMAL CHAT CONTROLS (Strictly Separate from VIP Chat Controls)
+  // ADMIN CHAT & GROUPS CONTROL + FULL CONVERSATION AUDIT
   // =========================================================================
   app.get('/api/admin/chat/overview', requireAdminSession, (_req, res) => {
+    const allAccounts = listTraderAccounts();
+    ensureOfficialGroupAndMember(undefined, allAccounts.map((a) => a.traderId));
     const config = getNormalChatConfig();
     const restrictions = listAllChatRestrictions();
-    const conversations = listAllConversationsAdmin().map((c) => ({
-      ...c,
-      memberCount: c.memberIds.length,
-    }));
-    const users = listTraderAccounts().map((a) => {
-      const p = getUserProfile(a.traderId);
-      const r = getUserChatRestriction(a.traderId);
+    const userMap = new Map(
+      allAccounts.map((a) => {
+        const p = getUserProfile(a.traderId);
+        const r = getUserChatRestriction(a.traderId);
+        return [
+          a.traderId,
+          {
+            traderId: a.traderId,
+            ahUid: p.ahUid || a.ahUid || getOrAssignAhUid(a.traderId),
+            displayName: p.displayName || a.displayName || 'AH Trader',
+            avatarUrl: p.avatarUrl || '',
+            presence: getUserPresence(a.traderId, p.ahUid || a.ahUid || '', p.displayName || ''),
+            muted: Boolean(r?.muted),
+            blocked: Boolean(r?.blocked),
+            reason: r?.reason || '',
+          },
+        ];
+      })
+    );
+    const conversations = listAllConversationsAdmin().map((c) => {
+      const members = c.memberIds.map((id) => userMap.get(id) || {
+        traderId: id,
+        ahUid: getOrAssignAhUid(id),
+        displayName: getUserProfile(id).displayName || id,
+        avatarUrl: getUserProfile(id).avatarUrl || '',
+        presence: getUserPresence(id, '', ''),
+        muted: false,
+        blocked: false,
+        reason: '',
+      });
       return {
-        traderId: a.traderId,
-        ahUid: p.ahUid || a.ahUid || getOrAssignAhUid(a.traderId),
-        displayName: p.displayName || a.displayName || 'AH Trader',
-        presence: getUserPresence(a.traderId, p.ahUid || a.ahUid || '', p.displayName || ''),
-        muted: Boolean(r?.muted),
-        blocked: Boolean(r?.blocked),
-        reason: r?.reason || '',
+        ...c,
+        isOfficial: Boolean(c.isOfficial || c.id === OFFICIAL_GROUP_ID),
+        memberCount: c.memberIds.length,
+        members,
+        callStats: c.type === 'DM' ? getDmCallStats(c.id) : undefined,
       };
     });
-    res.json({ ok: true, config, restrictions, conversations, users });
+    res.json({
+      ok: true,
+      officialGroupId: OFFICIAL_GROUP_ID,
+      config,
+      restrictions,
+      conversations,
+      users: Array.from(userMap.values()),
+    });
+  });
+
+  app.get('/api/admin/chat/conversations/:conversationId/messages', requireAdminSession, (req: AuthedRequest, res) => {
+    const conv = getConversationById(String(req.params.conversationId));
+    if (!conv) {
+      res.status(404).json({ error: 'Conversation not found.' });
+      return;
+    }
+    setScopedMediaCookie(req, res);
+    const messages = listMessagesForConversation(conv.id, 300);
+    const statusMap = getLatestStatusSummaryMap(req.session!.sub, true);
+    res.json({
+      ok: true,
+      conversation: enrichConversation(conv, req.session!.sub, statusMap, true),
+      messages,
+    });
+  });
+
+  app.patch('/api/admin/chat/groups/:conversationId', requireAdminSession, (req: AuthedRequest, res) => {
+    const convId = String(req.params.conversationId);
+    const updated = updateGroupAdminControls(convId, {
+      ...(typeof req.body?.title === 'string' ? { title: req.body.title } : {}),
+      ...(typeof req.body?.description === 'string' ? { description: req.body.description } : {}),
+      ...(typeof req.body?.avatarUrl === 'string' ? { avatarUrl: req.body.avatarUrl } : {}),
+      ...(typeof req.body?.locked === 'boolean' ? { locked: req.body.locked } : {}),
+      ...(typeof req.body?.isPaid === 'boolean' ? { isPaid: req.body.isPaid } : {}),
+      ...(typeof req.body?.paidPriceLabel === 'string' ? { paidPriceLabel: req.body.paidPriceLabel } : {}),
+      ...(Array.isArray(req.body?.paidUserIds) ? { paidUserIds: req.body.paidUserIds } : {}),
+      ...(Array.isArray(req.body?.paidAhUids) ? { paidAhUids: req.body.paidAhUids } : {}),
+      ...(Array.isArray(req.body?.adminIds) ? { adminIds: req.body.adminIds } : {}),
+      ...(typeof req.body?.ownerId === 'string' ? { ownerId: req.body.ownerId } : {}),
+      ...(req.body?.privacy === 'PUBLIC' || req.body?.privacy === 'PRIVATE' ? { privacy: req.body.privacy } : {}),
+      ...(req.body?.sendMode === 'EVERYONE' || req.body?.sendMode === 'ADMINS_ONLY' || req.body?.sendMode === 'SELECTED_MEMBERS'
+        ? { sendMode: req.body.sendMode }
+        : {}),
+    });
+    if (!updated) {
+      res.status(404).json({ error: 'Group not found.' });
+      return;
+    }
+    addAuditLog(
+      req.session?.displayName || 'ADMIN',
+      'CHAT_GROUP_ADMIN_UPDATED',
+      updated.id,
+      `title=${updated.title}, locked=${Boolean(updated.locked)}, paid=${Boolean(updated.isPaid)}`
+    );
+    emitToGroupMembers(updated, 'chat:group_updated', { conversationId: updated.id });
+    emitToGroupMembers(updated, 'chat:conversation_updated', { conversationId: updated.id });
+    broadcastAdminWs({ type: 'chat:group_updated', payload: { conversationId: updated.id } });
+    res.json({ ok: true, group: updated });
+  });
+
+  app.post('/api/admin/chat/groups/:conversationId/paid-access', requireAdminSession, (req: AuthedRequest, res) => {
+    const conv = getConversationById(String(req.params.conversationId));
+    if (!conv || conv.type !== 'GROUP') {
+      res.status(404).json({ error: 'Group not found.' });
+      return;
+    }
+    const action = req.body?.action === 'revoke' ? 'revoke' : 'grant';
+    const rawUid = String(req.body?.ahUid || '').trim().toUpperCase();
+    const rawTraderId = String(req.body?.traderId || '').trim();
+
+    let resolvedTraderId = rawTraderId;
+    let resolvedAhUid = rawUid;
+    if (rawUid && !resolvedTraderId) {
+      const acct = findTraderAccountByAhUid(rawUid);
+      if (acct) {
+        resolvedTraderId = acct.traderId;
+        resolvedAhUid = (acct.ahUid || rawUid).toUpperCase();
+      }
+    } else if (resolvedTraderId && !resolvedAhUid) {
+      const acct = getTraderAccountById(resolvedTraderId);
+      const prof = getUserProfile(resolvedTraderId);
+      resolvedAhUid = (prof.ahUid || acct?.ahUid || '').toUpperCase();
+    }
+
+    if (!resolvedTraderId && !resolvedAhUid) {
+      res.status(400).json({ error: 'Provide a valid AH UID or trader ID.' });
+      return;
+    }
+
+    const userSet = new Set(conv.paidUserIds || []);
+    const uidSet = new Set((conv.paidAhUids || []).map((x) => x.toUpperCase()));
+    if (action === 'grant') {
+      if (resolvedTraderId) userSet.add(resolvedTraderId);
+      if (resolvedAhUid) uidSet.add(resolvedAhUid);
+    } else {
+      if (resolvedTraderId) userSet.delete(resolvedTraderId);
+      if (resolvedAhUid) uidSet.delete(resolvedAhUid);
+    }
+
+    const updated = updateGroupAdminControls(conv.id, {
+      paidUserIds: Array.from(userSet),
+      paidAhUids: Array.from(uidSet),
+    });
+    if (updated) {
+      emitToGroupMembers(updated, 'chat:group_updated', { conversationId: updated.id });
+      emitToGroupMembers(updated, 'chat:conversation_updated', { conversationId: updated.id });
+      if (resolvedTraderId) {
+        sendWsToTrader(resolvedTraderId, { type: 'chat:conversation_updated', payload: { conversationId: updated.id } });
+      }
+    }
+    res.json({ ok: true, group: updated });
+  });
+
+  app.post('/api/admin/chat/groups/:conversationId/icon', requireAdminSession, (req: AuthedRequest, res) => {
+    const conv = getConversationById(String(req.params.conversationId));
+    if (!conv || conv.type !== 'GROUP') {
+      res.status(404).json({ error: 'Group not found.' });
+      return;
+    }
+    const dataBase64 = String(req.body?.dataBase64 || '').replace(/^data:[^;]+;base64,/, '').trim();
+    if (!dataBase64) {
+      res.status(400).json({ error: 'Missing image payload.' });
+      return;
+    }
+    const buf = Buffer.from(dataBase64, 'base64');
+    if (buf.length === 0 || buf.length > 5 * 1024 * 1024) {
+      res.status(400).json({ error: 'Group icon must be under 5 MB.' });
+      return;
+    }
+    const detected = detectMagicMedia(buf);
+    if (!detected || detected.kind !== 'IMAGE') {
+      res.status(400).json({ error: 'Group icon must be PNG, JPEG, GIF, or WEBP.' });
+      return;
+    }
+    const storedFileName = `grp-icon-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.${detected.ext}`;
+    const resolved = path.resolve(NORMAL_CHAT_MEDIA_DIR, storedFileName);
+    if (!resolved.startsWith(NORMAL_CHAT_MEDIA_DIR + path.sep)) {
+      res.status(400).json({ error: 'Invalid path.' });
+      return;
+    }
+    fs.writeFileSync(resolved, buf);
+    const attachment = registerNormalChatAttachment({
+      kind: 'IMAGE',
+      originalName: `group-icon.${detected.ext}`,
+      storedFileName,
+      mimeType: detected.mime,
+      sizeBytes: buf.length,
+      uploadedBy: req.session!.sub,
+    });
+    const updated = updateGroupAdminControls(conv.id, { avatarUrl: attachment.privateUrl });
+    if (updated) {
+      emitToGroupMembers(updated, 'chat:group_updated', { conversationId: updated.id });
+      emitToGroupMembers(updated, 'chat:conversation_updated', { conversationId: updated.id });
+    }
+    setScopedMediaCookie(req, res);
+    res.json({ ok: true, group: updated });
+  });
+
+  app.post('/api/admin/chat/groups', requireAdminSession, (req: AuthedRequest, res) => {
+    const title = String(req.body?.title || '').trim();
+    const description = String(req.body?.description || '').trim();
+    if (!title || title.length < 2) {
+      res.status(400).json({ error: 'Group name must be at least 2 characters.' });
+      return;
+    }
+    const addAllUsers = Boolean(req.body?.addAllUsers);
+    const memberIds = addAllUsers
+      ? listTraderAccounts().map((a) => a.traderId)
+      : Array.isArray(req.body?.memberIds)
+      ? req.body.memberIds.map((x: unknown) => String(x || '').trim()).filter(Boolean)
+      : [];
+    const conv = createGroupConversation({
+      creatorId: req.session!.sub,
+      title,
+      description,
+      memberIds,
+      privacy: req.body?.privacy === 'PUBLIC' ? 'PUBLIC' : 'PRIVATE',
+    });
+    const updated = updateGroupAdminControls(conv.id, {
+      ...(typeof req.body?.avatarUrl === 'string' && req.body.avatarUrl.trim() ? { avatarUrl: req.body.avatarUrl } : {}),
+      locked: Boolean(req.body?.locked),
+      isPaid: Boolean(req.body?.isPaid),
+      paidPriceLabel: typeof req.body?.paidPriceLabel === 'string' ? req.body.paidPriceLabel : '',
+    });
+    if (updated) {
+      emitToGroupMembers(updated, 'chat:conversation_updated', { conversationId: updated.id });
+    }
+    res.status(201).json({ ok: true, group: updated || conv });
   });
 
   app.patch('/api/admin/chat/config', requireAdminSession, (req: AuthedRequest, res) => {

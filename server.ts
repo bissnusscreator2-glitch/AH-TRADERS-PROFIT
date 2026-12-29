@@ -230,8 +230,8 @@ import { registerUniversalAiRoutes } from './server/universalAiRoutes.ts';
 import { registerVipChatAndUidControlRoutes } from './server/vipChatRoutes.ts';
 import { registerNormalChatRoutes } from './server/normalChatRoutes.ts';
 import { registerUserStatusRoutes } from './server/userStatusRoutes.ts';
-import { registerPushRoutes, sendPushToTrader } from './server/pushService.ts';
-import { getConversationById } from './server/normalChatStore.ts';
+import { getPushSubscriptionCount, registerPushRoutes, sendPushToTrader } from './server/pushService.ts';
+import { getConversationById, recordDirectCallLogMessage } from './server/normalChatStore.ts';
 import {
   connectUserPresence,
   disconnectUserPresence,
@@ -5213,7 +5213,7 @@ app.post('/api/direct-call/signal', requireSession, (req: AuthedRequest, res) =>
     res.status(result.statusCode).json({ ok: false, reason: result.reason, busy: result.reason === 'busy' });
     return;
   }
-  res.json({ ok: true, sigId: result.sigId, wsDelivered: result.wsDelivered });
+  res.json({ ok: true, sigId: result.sigId, wsDelivered: result.wsDelivered, pushSubsCount: result.pushSubsCount });
 });
 
 app.get('/api/direct-call/signals', requireSession, (req: AuthedRequest, res) => {
@@ -5277,12 +5277,12 @@ app.post('/api/direct-call/decline-push', (req, res) => {
     res.status(403).json({ ok: false, error: 'Invalid token.' });
     return;
   }
-  const callerId = entry.callerId;
-  const calleeId = entry.calleeId;
+  const snapshot = { ...entry };
   clearDirectCallEntry(callId);
-  deliverDirectCallPacket(callerId, 'call:reject', {
+  logAndBroadcastDirectCall(snapshot, 'DECLINED');
+  deliverDirectCallPacket(snapshot.callerId, 'call:reject', {
     callId,
-    fromTraderId: calleeId,
+    fromTraderId: snapshot.calleeId,
     reason: 'declined',
   });
   res.json({ ok: true });
@@ -6461,10 +6461,58 @@ const activeDirectCalls = new Map<
     mode: 'VOICE' | 'VIDEO';
     status: 'RINGING' | 'CONNECTED';
     createdAtMs: number;
+    connectedAtMs?: number;
     declineToken?: string;
+    logged?: boolean;
     timer?: ReturnType<typeof setTimeout>;
   }
 >();
+
+function logAndBroadcastDirectCall(
+  entry: {
+    callId: string;
+    callerId: string;
+    calleeId: string;
+    mode: 'VOICE' | 'VIDEO';
+    status: 'RINGING' | 'CONNECTED';
+    connectedAtMs?: number;
+    logged?: boolean;
+  },
+  outcome: 'COMPLETED' | 'MISSED' | 'DECLINED' | 'NO_ANSWER'
+) {
+  if (entry.logged) return;
+  entry.logged = true;
+  try {
+    const callerProf = getUserProfile(entry.callerId);
+    const durationSec =
+      outcome === 'COMPLETED' && entry.connectedAtMs
+        ? Math.max(1, Math.round((Date.now() - entry.connectedAtMs) / 1000))
+        : 0;
+    const { conversation, message } = recordDirectCallLogMessage({
+      callerId: entry.callerId,
+      calleeId: entry.calleeId,
+      callerAhUid: callerProf.ahUid || '',
+      callerDisplayName: callerProf.displayName || 'Trader',
+      callerAvatarUrl: callerProf.avatarUrl || '',
+      mode: entry.mode,
+      status: outcome,
+      durationSec,
+    });
+    const targets = [entry.callerId, entry.calleeId];
+    for (const tid of targets) {
+      sendWsToTrader(tid, {
+        type: 'chat:message',
+        payload: { conversationId: conversation.id, message },
+      });
+      sendWsToTrader(tid, {
+        type: 'chat:conversation_updated',
+        payload: { conversationId: conversation.id },
+      });
+    }
+  } catch (err) {
+    console.error('[DirectCall] failed to log call message:', err);
+  }
+}
 
 function clearDirectCallEntry(callId: string) {
   const entry = activeDirectCalls.get(callId);
@@ -6520,7 +6568,7 @@ function relayDirectCallSignal(
     | 'call:rtc_answer'
     | 'call:rtc_ice',
   rawPayload: Record<string, unknown>
-): { ok: boolean; statusCode: number; reason?: string; sigId?: string; wsDelivered?: number } {
+): { ok: boolean; statusCode: number; reason?: string; sigId?: string; wsDelivered?: number; pushSubsCount?: number } {
   const callId = typeof rawPayload?.callId === 'string' ? rawPayload.callId.trim().slice(0, 96) : '';
   const targetTraderId =
     typeof rawPayload?.targetTraderId === 'string' ? rawPayload.targetTraderId.trim().slice(0, 128) : '';
@@ -6545,13 +6593,24 @@ function relayDirectCallSignal(
       return { ok: false, statusCode: 409, reason: 'busy' };
     }
     const callerProfile = getUserProfile(senderId);
+    const callerName = callerProfile.displayName || senderDisplayName || 'Trader';
     const declineToken = crypto.randomBytes(16).toString('hex');
     const timer = setTimeout(() => {
       const cur = activeDirectCalls.get(callId);
       if (cur && cur.status === 'RINGING') {
+        const snapshot = { ...cur };
         clearDirectCallEntry(callId);
-        deliverDirectCallPacket(cur.callerId, 'call:cancel', { callId, reason: 'timeout' });
-        deliverDirectCallPacket(cur.calleeId, 'call:cancel', { callId, reason: 'timeout' });
+        logAndBroadcastDirectCall(snapshot, 'NO_ANSWER');
+        deliverDirectCallPacket(snapshot.callerId, 'call:cancel', { callId, reason: 'timeout' });
+        deliverDirectCallPacket(snapshot.calleeId, 'call:cancel', { callId, reason: 'timeout' });
+        void sendPushToTrader(snapshot.calleeId, 'calls', {
+          title: `Missed ${snapshot.mode === 'VIDEO' ? 'Video' : 'Voice'} Call`,
+          body: `Missed call from ${callerName}`,
+          tag: `call-${callId}`,
+          url: '/?tab=chat',
+          requireInteraction: false,
+          actions: [],
+        });
       }
     }, 65_000);
     activeDirectCalls.set(callId, {
@@ -6564,7 +6623,6 @@ function relayDirectCallSignal(
       declineToken,
       timer,
     });
-    const callerName = callerProfile.displayName || senderDisplayName || 'Trader';
     const { sigId, wsDelivered } = deliverDirectCallPacket(targetTraderId, 'call:invite', {
       callId,
       mode,
@@ -6573,6 +6631,7 @@ function relayDirectCallSignal(
       fromAhUid: callerProfile.ahUid || '',
       fromAvatarUrl: callerProfile.avatarUrl || '',
     });
+    const pushSubsCount = getPushSubscriptionCount(targetTraderId);
     void sendPushToTrader(targetTraderId, 'calls', {
       title: `Incoming ${mode === 'VIDEO' ? 'Video' : 'Voice'} Call`,
       body: `${callerName} is calling you on AH TRADING`,
@@ -6584,8 +6643,12 @@ function relayDirectCallSignal(
       callerName,
       callMode: mode,
       declineToken,
+    }).then((r) => {
+      if (wsDelivered === 0 || r.failed > 0) {
+        console.log(`[DirectCall] invite push target=${targetTraderId} wsDelivered=${wsDelivered} subs=${pushSubsCount} sent=${r.sent} failed=${r.failed}`);
+      }
     });
-    return { ok: true, statusCode: 200, sigId, wsDelivered };
+    return { ok: true, statusCode: 200, sigId, wsDelivered, pushSubsCount };
   }
 
   if (type === 'call:accept' || type === 'call:reject' || type === 'call:cancel' || type === 'call:end') {
@@ -6601,8 +6664,29 @@ function relayDirectCallSignal(
           entry.timer = undefined;
         }
         entry.status = 'CONNECTED';
+        if (!entry.connectedAtMs) entry.connectedAtMs = Date.now();
       } else {
+        const wasRinging = entry.status === 'RINGING';
+        const snapshot = { ...entry };
+        const callerNameForMissed = getUserProfile(entry.callerId).displayName || 'Trader';
         clearDirectCallEntry(callId);
+        const outcome: 'COMPLETED' | 'MISSED' | 'DECLINED' | 'NO_ANSWER' =
+          snapshot.status === 'CONNECTED' && snapshot.connectedAtMs
+            ? 'COMPLETED'
+            : type === 'call:reject'
+            ? 'DECLINED'
+            : 'MISSED';
+        logAndBroadcastDirectCall(snapshot, outcome);
+        if (wasRinging && type === 'call:cancel' && senderId === snapshot.callerId) {
+          void sendPushToTrader(snapshot.calleeId, 'calls', {
+            title: `Missed ${snapshot.mode === 'VIDEO' ? 'Video' : 'Voice'} Call`,
+            body: `Missed call from ${callerNameForMissed}`,
+            tag: `call-${callId}`,
+            url: '/?tab=chat',
+            requireInteraction: false,
+            actions: [],
+          });
+        }
       }
       const { sigId, wsDelivered } = deliverDirectCallPacket(peerId, type, {
         callId,
@@ -6994,7 +7078,12 @@ wss.on('connection', (ws, req) => {
         for (const [callId, call] of activeDirectCalls.entries()) {
           if (call.callerId === sess.sub || call.calleeId === sess.sub) {
             const peerId = call.callerId === sess.sub ? call.calleeId : call.callerId;
+            const snapshot = { ...call };
             clearDirectCallEntry(callId);
+            logAndBroadcastDirectCall(
+              snapshot,
+              snapshot.status === 'CONNECTED' && snapshot.connectedAtMs ? 'COMPLETED' : 'MISSED'
+            );
             sendWsToTrader(peerId, { type: 'call:end', payload: { callId, reason: 'disconnected' } });
           }
         }

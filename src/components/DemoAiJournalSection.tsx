@@ -449,12 +449,20 @@ export default function DemoAiJournalSection({ instruments }: DemoAiJournalSecti
                 const inst = instMap.get(entry.symbol);
                 const decimals = inst?.decimals ?? 4;
                 return (
-                  <button
+                  <div
                     key={entry.tradeId}
-                    type="button"
+                    role="button"
+                    tabIndex={0}
                     onClick={() => {
                       setRegenError(null);
                       setSelectedEntry(entry);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setRegenError(null);
+                        setSelectedEntry(entry);
+                      }
                     }}
                     className="text-left w-full border border-[#302719] bg-[#080808] hover:border-[#D4AF37] rounded-lg p-3.5 transition-colors cursor-pointer space-y-2.5"
                   >
@@ -534,11 +542,40 @@ export default function DemoAiJournalSection({ instruments }: DemoAiJournalSecti
 
                     <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#302719]/60 pt-2">
                       <ReviewStatusBadge status={entry.aiReview.status} />
-                      <span className="text-[11px] text-[#A6A6A6] line-clamp-1 flex-1 min-w-[160px] text-right">
+                      <span className="text-[11px] text-[#A6A6A6] line-clamp-1 flex-1 min-w-[120px] text-right">
                         {entry.aiReview.whyWonOrLost}
                       </span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setShareTrade({
+                            tradeId: entry.tradeId,
+                            accountType: 'DEMO',
+                            symbol: entry.symbol,
+                            direction: entry.direction,
+                            entryPrice: entry.entryPrice,
+                            exitPrice: entry.exitPrice,
+                            stopLoss: entry.stopLoss,
+                            takeProfit: entry.takeProfit1,
+                            lotSize: entry.lotSize,
+                            pnlUsd: entry.realizedPnlUsd,
+                            isClosed: true,
+                            openedAt: entry.entryTimestamp,
+                            closedAt: entry.exitTimestamp,
+                            durationLabel: entry.durationLabel,
+                            closeReason: entry.closeReason,
+                            decimals: inst?.decimals,
+                          });
+                        }}
+                        title="Share Closed Trade P&L Card"
+                        className="h-7 px-2 rounded border border-[#D4AF37]/50 bg-[#1A1710] hover:bg-[#D4AF37] text-[#F5D76E] hover:text-[#050505] text-[10px] font-mono font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors shrink-0"
+                      >
+                        <Share2 className="w-3 h-3" />
+                        <span>Share P&amp;L</span>
+                      </button>
                     </div>
-                  </button>
+                  </div>
                 );
               })}
             </div>

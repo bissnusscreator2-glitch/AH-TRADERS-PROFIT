@@ -1,12 +1,7 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { Bell, BellOff, BellRing, Clock, Cloud, Radio, Sparkles, Wifi, WifiOff } from 'lucide-react';
+import React from 'react';
+import { Bell, BellOff, BellRing, Cloud, Sparkles, Wifi } from 'lucide-react';
 import type { MarketInstrument, MarketQuote } from '../types/trading';
 import ahTradingLogo from '../assets/images/ah_trading_logo_1795967832410.jpg';
-import {
-  formatZonedClock,
-  getSynchronizedNowMs,
-  getTradingSessionsStatus,
-} from '../lib/timezones';
 import type { NativeNotificationPermission } from '../lib/nativeNotifications';
 import { useOnlineStatus } from '../hooks/usePWAInstall';
 import AssetLogo from './AssetLogo';
@@ -35,43 +30,19 @@ export default function TerminalHeader({
   selectedSymbol,
   activeInstrument,
   activeQuote,
-  wsConnected,
-  clockFormat12h,
   firebaseConnected,
   unreadNotifications,
   notificationPermission,
   nativeNotificationsEnabled,
   onEnableNativeNotifications,
   onOpenNotifications,
-  onToggleClockFormat,
   onOpenGoogleSync,
   onOpenCharts,
   onOpenMarketWatch,
   onOpenSmartSearch,
 }: TerminalHeaderProps) {
-  const [syncNowMs, setSyncNowMs] = useState<number>(() => getSynchronizedNowMs());
-
-  useEffect(() => {
-    const updateClock = () => setSyncNowMs(getSynchronizedNowMs());
-    updateClock();
-    const id = setInterval(updateClock, 1000);
-    const onVis = () => {
-      if (document.visibilityState === 'visible') updateClock();
-    };
-    document.addEventListener('visibilitychange', onVis);
-    return () => {
-      clearInterval(id);
-      document.removeEventListener('visibilitychange', onVis);
-    };
-  }, []);
-
-  const pkt = useMemo(() => formatZonedClock(syncNowMs, 'Asia/Karachi', clockFormat12h), [syncNowMs, clockFormat12h]);
-  const ist = useMemo(() => formatZonedClock(syncNowMs, 'Asia/Kolkata', clockFormat12h), [syncNowMs, clockFormat12h]);
-  const sessions = useMemo(() => getTradingSessionsStatus(syncNowMs, clockFormat12h), [syncNowMs, clockFormat12h]);
-
   const isOnline = useOnlineStatus();
   const decimals = activeInstrument?.decimals ?? 2;
-  const feedStatus = !isOnline ? 'OFFLINE' : activeQuote?.marketStatus || (wsConnected ? 'LIVE' : 'DELAYED');
 
   return (
     <header className="fixed top-0 left-0 right-0 z-50 h-12 bg-[#0D0D0D] border-b border-[#302719] px-1.5 sm:px-3 flex items-center justify-between gap-1 sm:gap-3 overflow-hidden">
@@ -133,101 +104,10 @@ export default function TerminalHeader({
           )}
         </button>
 
-        {/* London & New York Sessions converted to PKT & IST */}
-        <div className="hidden 2xl:flex items-center gap-2 text-[11px] font-mono">
-          {sessions.map((s) => (
-            <div
-              key={s.name}
-              title={`${s.name} Session: ${s.pktWindow} | ${s.istWindow}`}
-              className="flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#050505] border border-[#302719]"
-            >
-              <span
-                className={`w-1.5 h-1.5 rounded-full ${
-                  s.active ? 'bg-[#00D68F]' : 'bg-[#A6A6A6]/40'
-                }`}
-              />
-              <span className={s.active ? 'text-[#F5F5F5] font-semibold' : 'text-[#A6A6A6]'}>
-                {s.name}
-              </span>
-              <span className="text-[#A6A6A6]">{s.pktWindow}</span>
-            </div>
-          ))}
-        </div>
       </div>
 
-      {/* Right: Dual Live Clocks (PKT & IST) + Feed Telemetry + Cloud Sync */}
+      {/* Right: Smart Search, Alerts & Cloud Sync */}
       <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-        {/* Dual Clocks: Pakistan (PKT) & India (IST) */}
-        <button
-          type="button"
-          onClick={onToggleClockFormat}
-          title="Click to toggle 12h / 24h clock format"
-          className="flex items-center gap-1.5 sm:gap-2.5 px-1.5 sm:px-2.5 py-1 rounded bg-[#050505] border border-[#302719] hover:border-[#D4AF37] text-[10px] sm:text-[11px] font-mono cursor-pointer whitespace-nowrap"
-        >
-          <Clock className="w-3.5 h-3.5 text-[#D4AF37] hidden md:block shrink-0" />
-          <div className="flex items-center gap-1">
-            <span className="hidden min-[300px]:inline text-[#A6A6A6]">PKT</span>
-            <span className="text-[#F5F5F5] font-semibold tabular-nums">{pkt.time}</span>
-            <span className="hidden xl:inline text-[#A6A6A6] text-[10px]">{pkt.date}</span>
-          </div>
-          <span className="hidden sm:inline text-[#302719]">|</span>
-          <div className="hidden sm:flex items-center gap-1">
-            <span className="text-[#A6A6A6]">IST</span>
-            <span className="text-[#F5F5F5] font-semibold tabular-nums">{ist.time}</span>
-            <span className="hidden xl:inline text-[#A6A6A6] text-[10px]">{ist.date}</span>
-          </div>
-        </button>
-
-        {/* Feed Status & Latency Indicator */}
-        {(() => {
-          const feedLabel = !isOnline
-            ? 'Offline'
-            : !wsConnected
-            ? 'Reconnecting to Provider'
-            : feedStatus === 'LIVE'
-            ? 'Market Feed Connected'
-            : feedStatus === 'DELAYED'
-            ? 'Reconnecting to Provider'
-            : feedStatus === 'DISCONNECTED'
-            ? 'Provider Temporarily Unavailable'
-            : 'Connecting to Market Feed';
-          return (
-            <div
-              title={`${feedLabel} · ${activeQuote?.source || 'Market Feed'}`}
-              className="hidden md:flex items-center gap-1.5 px-2 py-1 rounded bg-[#050505] border border-[#302719] text-[11px] font-mono"
-            >
-              {isOnline && wsConnected ? (
-                <Radio
-                  className={`w-3 h-3 ${
-                    feedStatus === 'LIVE'
-                      ? 'text-[#00D68F]'
-                      : feedStatus === 'DELAYED'
-                      ? 'text-[#D4AF37]'
-                      : 'text-[#FF4D5A]'
-                  }`}
-                />
-              ) : (
-                <WifiOff className="w-3 h-3 text-[#FF4D5A]" />
-              )}
-              <span
-                className={
-                  !isOnline
-                    ? 'text-[#FF4D5A] font-semibold'
-                    : !wsConnected || feedStatus === 'DELAYED'
-                    ? 'text-[#D4AF37] font-semibold'
-                    : feedStatus === 'LIVE'
-                    ? 'text-[#00D68F] font-semibold'
-                    : 'text-[#FF4D5A] font-semibold'
-                }
-              >
-                {isOnline && feedStatus === 'LIVE' && wsConnected ? 'LIVE' : feedLabel}
-              </span>
-              {isOnline && activeQuote?.latencyMs !== undefined && activeQuote.latencyMs > 0 && (
-                <span className="text-[#A6A6A6] tabular-nums">{activeQuote.latencyMs}ms</span>
-              )}
-            </div>
-          );
-        })()}
 
         <button
           type="button"

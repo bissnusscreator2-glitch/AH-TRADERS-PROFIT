@@ -72,12 +72,27 @@ export interface NormalChatAttachment {
   uploadedAt: string;
 }
 
+export const OFFICIAL_GROUP_ID = 'grp_ah_trading_official';
+
+export interface NormalChatCallMeta {
+  mode: 'VOICE' | 'VIDEO';
+  status: 'COMPLETED' | 'MISSED' | 'DECLINED' | 'NO_ANSWER';
+  durationSec: number;
+  callerId: string;
+}
+
 export interface NormalChatConversation {
   id: string;
   type: 'DM' | 'GROUP';
   title: string;
   description?: string;
   avatarUrl?: string;
+  isOfficial?: boolean;
+  locked?: boolean;
+  isPaid?: boolean;
+  paidPriceLabel?: string;
+  paidUserIds?: string[];
+  paidAhUids?: string[];
   memberIds: string[]; // traderIds
   adminIds: string[]; // traderIds for GROUP
   ownerId?: string;
@@ -104,6 +119,7 @@ export interface NormalChatMessage {
   senderDisplayName: string;
   senderAvatarUrl: string;
   content: string;
+  callMeta?: NormalChatCallMeta;
   attachments: NormalChatAttachment[];
   replyToId?: string | null;
   replyToPreview?: string | null;
@@ -175,12 +191,24 @@ export function normalizeGroupSettings(raw?: Partial<GroupSettings> | null): Gro
 
 function hydrateConversation(conv: NormalChatConversation): NormalChatConversation {
   if (conv.type !== 'GROUP') return conv;
+  const isOfficial = Boolean(conv.isOfficial || conv.id === OFFICIAL_GROUP_ID);
   const ownerId = conv.ownerId || conv.createdBy;
-  const adminIds = Array.from(new Set([ownerId, ...(conv.adminIds || [])])).filter((id) =>
+  const adminIds = Array.from(new Set([...(ownerId ? [ownerId] : []), ...(conv.adminIds || [])])).filter((id) =>
     conv.memberIds.includes(id)
   );
   return {
     ...conv,
+    isOfficial,
+    locked: Boolean(conv.locked),
+    isPaid: Boolean(conv.isPaid),
+    paidPriceLabel: typeof conv.paidPriceLabel === 'string' ? conv.paidPriceLabel : '',
+    paidUserIds: Array.isArray(conv.paidUserIds)
+      ? Array.from(new Set(conv.paidUserIds.map((x) => String(x).trim()).filter(Boolean)))
+      : [],
+    paidAhUids: Array.isArray(conv.paidAhUids)
+      ? Array.from(new Set(conv.paidAhUids.map((x) => String(x).trim().toUpperCase()).filter(Boolean)))
+      : [],
+    avatarUrl: isOfficial && !conv.avatarUrl ? '/pwa-192x192.png' : conv.avatarUrl,
     ownerId,
     adminIds,
     restrictedMemberIds: Array.isArray(conv.restrictedMemberIds)
@@ -278,6 +306,177 @@ export function isGroupOwner(conv: NormalChatConversation, traderId: string, isP
   if (isPlatformAdmin) return true;
   if (conv.type !== 'GROUP') return false;
   return (conv.ownerId || conv.createdBy) === traderId;
+}
+
+export function hasGroupPaidAccess(
+  conv: NormalChatConversation,
+  traderId: string,
+  ahUid = '',
+  isPlatformAdmin = false
+): boolean {
+  if (conv.type !== 'GROUP' || !conv.isPaid) return true;
+  if (isPlatformAdmin) return true;
+  if (isGroupOwnerOrAdmin(conv, traderId, false)) return true;
+  if ((conv.paidUserIds || []).includes(traderId)) return true;
+  const cleanUid = ahUid.trim().toUpperCase();
+  if (cleanUid && (conv.paidAhUids || []).map((x) => x.toUpperCase()).includes(cleanUid)) return true;
+  return false;
+}
+
+export function ensureOfficialGroupAndMember(
+  traderId?: string,
+  allTraderIds: string[] = []
+): NormalChatConversation {
+  let idx = db.conversations.findIndex((c) => c.id === OFFICIAL_GROUP_ID);
+  const ts = nowIso();
+  const seedMembers = Array.from(
+    new Set([
+      ...(traderId ? [traderId] : []),
+      ...allTraderIds.map((x) => String(x || '').trim()).filter(Boolean),
+    ])
+  );
+
+  if (idx < 0) {
+    const conv: NormalChatConversation = hydrateConversation({
+      id: OFFICIAL_GROUP_ID,
+      type: 'GROUP',
+      title: 'AH TRADING Official',
+      description: 'Official AH TRADING community group. All registered traders join automatically.',
+      avatarUrl: '/pwa-192x192.png',
+      isOfficial: true,
+      locked: false,
+      isPaid: false,
+      paidPriceLabel: '',
+      paidUserIds: [],
+      paidAhUids: [],
+      memberIds: seedMembers,
+      adminIds: [],
+      ownerId: 'ADMIN',
+      restrictedMemberIds: [],
+      pinnedMessageId: null,
+      inviteLink: null,
+      joinRequests: [],
+      settings: normalizeGroupSettings({
+        privacy: 'PUBLIC',
+        requireApproval: false,
+        sendMode: 'EVERYONE',
+      }),
+      userNotifyPrefs: {},
+      createdBy: 'ADMIN',
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    db.conversations.unshift(conv);
+    saveDb();
+    return conv;
+  }
+
+  const current = db.conversations[idx];
+  const memberSet = new Set(current.memberIds);
+  let changed = false;
+  if (!current.isOfficial) {
+    current.isOfficial = true;
+    changed = true;
+  }
+  if (!current.avatarUrl) {
+    current.avatarUrl = '/pwa-192x192.png';
+    changed = true;
+  }
+  for (const id of seedMembers) {
+    if (!memberSet.has(id)) {
+      memberSet.add(id);
+      changed = true;
+    }
+  }
+  if (changed) {
+    current.memberIds = Array.from(memberSet);
+    current.updatedAt = ts;
+    db.conversations[idx] = hydrateConversation(current);
+    saveDb();
+  }
+  return hydrateConversation(db.conversations[idx]);
+}
+
+export function updateGroupAdminControls(
+  conversationId: string,
+  patch: {
+    title?: string;
+    description?: string;
+    avatarUrl?: string;
+    locked?: boolean;
+    isPaid?: boolean;
+    paidPriceLabel?: string;
+    paidUserIds?: string[];
+    paidAhUids?: string[];
+    adminIds?: string[];
+    ownerId?: string;
+    privacy?: GroupPrivacyMode;
+    sendMode?: GroupSendMode;
+  }
+): NormalChatConversation | null {
+  const idx = db.conversations.findIndex((c) => c.id === conversationId && c.type === 'GROUP');
+  if (idx < 0) return null;
+  const current = hydrateConversation(db.conversations[idx]);
+  const prevSettings = normalizeGroupSettings(current.settings);
+
+  const nextSettings = normalizeGroupSettings({
+    ...prevSettings,
+    ...(patch.privacy ? { privacy: patch.privacy } : {}),
+    ...(patch.sendMode ? { sendMode: patch.sendMode } : {}),
+  });
+
+  const nextOwnerId =
+    typeof patch.ownerId === 'string' && patch.ownerId.trim()
+      ? patch.ownerId.trim()
+      : current.ownerId || current.createdBy;
+
+  const nextMemberSet = new Set(current.memberIds);
+  if (Array.isArray(patch.adminIds)) {
+    for (const aid of patch.adminIds) {
+      if (aid && aid !== 'ADMIN') nextMemberSet.add(aid);
+    }
+  }
+  if (nextOwnerId && nextOwnerId !== 'ADMIN') {
+    nextMemberSet.add(nextOwnerId);
+  }
+
+  const next: NormalChatConversation = {
+    ...current,
+    ...(typeof patch.title === 'string' && patch.title.trim().length >= 2
+      ? { title: patch.title.trim().slice(0, 64) }
+      : {}),
+    ...(typeof patch.description === 'string'
+      ? { description: patch.description.trim().slice(0, 320) }
+      : {}),
+    ...(typeof patch.avatarUrl === 'string'
+      ? { avatarUrl: patch.avatarUrl.trim().slice(0, 500) }
+      : {}),
+    ...(typeof patch.locked === 'boolean' ? { locked: patch.locked } : {}),
+    ...(typeof patch.isPaid === 'boolean' ? { isPaid: patch.isPaid } : {}),
+    ...(typeof patch.paidPriceLabel === 'string'
+      ? { paidPriceLabel: patch.paidPriceLabel.trim().slice(0, 60) }
+      : {}),
+    ...(Array.isArray(patch.paidUserIds)
+      ? { paidUserIds: Array.from(new Set(patch.paidUserIds.map((x) => String(x).trim()).filter(Boolean))) }
+      : {}),
+    ...(Array.isArray(patch.paidAhUids)
+      ? {
+          paidAhUids: Array.from(
+            new Set(patch.paidAhUids.map((x) => String(x).trim().toUpperCase()).filter(Boolean))
+          ),
+        }
+      : {}),
+    ownerId: nextOwnerId,
+    memberIds: Array.from(nextMemberSet),
+    adminIds: Array.isArray(patch.adminIds)
+      ? Array.from(new Set(patch.adminIds.map((x) => String(x).trim()).filter(Boolean)))
+      : current.adminIds,
+    settings: nextSettings,
+    updatedAt: nowIso(),
+  };
+  db.conversations[idx] = hydrateConversation(next);
+  saveDb();
+  return db.conversations[idx];
 }
 
 export function getNormalChatConfig(): NormalChatConfig {
@@ -614,6 +813,9 @@ export function removeMemberFromGroup(conversationId: string, memberId: string):
   }
 
   if (nextMembers.length === 0) {
+    if (conv.id === OFFICIAL_GROUP_ID || conv.isOfficial) {
+      return conv;
+    }
     db.conversations.splice(idx, 1);
     saveDb();
     return null;
@@ -678,8 +880,10 @@ export function updateGroupMemberRole(
 }
 
 export function deleteGroupConversation(conversationId: string): NormalChatConversation | null {
+  if (conversationId === OFFICIAL_GROUP_ID) return null;
   const idx = db.conversations.findIndex((c) => c.id === conversationId && c.type === 'GROUP');
   if (idx < 0) return null;
+  if (db.conversations[idx].isOfficial) return null;
   const [removed] = db.conversations.splice(idx, 1);
   db.messages = db.messages.filter((m) => m.conversationId !== conversationId);
   saveDb();
@@ -930,4 +1134,99 @@ export function toggleNormalChatReaction(messageId: string, userId: string, emoj
   else msg.reactions[clean] = Array.from(current);
   saveDb();
   return msg;
+}
+
+export function formatCallDurationShort(sec: number): string {
+  const safe = Math.max(0, Math.round(sec));
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const rem = safe % 60;
+  const mm = String(mins).padStart(2, '0');
+  const ss = String(rem).padStart(2, '0');
+  return hrs > 0 ? `${hrs}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+export function getDmCallStats(conversationId: string): {
+  totalCalls: number;
+  completedCalls: number;
+  missedCalls: number;
+  totalDurationSec: number;
+} {
+  let totalCalls = 0;
+  let completedCalls = 0;
+  let missedCalls = 0;
+  let totalDurationSec = 0;
+  for (const m of db.messages) {
+    if (m.conversationId !== conversationId || !m.callMeta || m.deletedAt) continue;
+    totalCalls += 1;
+    if (m.callMeta.status === 'COMPLETED') {
+      completedCalls += 1;
+      totalDurationSec += Math.max(0, Number(m.callMeta.durationSec || 0));
+    } else {
+      missedCalls += 1;
+    }
+  }
+  return { totalCalls, completedCalls, missedCalls, totalDurationSec };
+}
+
+export function recordDirectCallLogMessage(input: {
+  callerId: string;
+  calleeId: string;
+  callerAhUid?: string;
+  callerDisplayName?: string;
+  callerAvatarUrl?: string;
+  mode: 'VOICE' | 'VIDEO';
+  status: 'COMPLETED' | 'MISSED' | 'DECLINED' | 'NO_ANSWER';
+  durationSec?: number;
+}): { conversation: NormalChatConversation; message: NormalChatMessage } {
+  const conv = getOrCreateDmConversation(input.callerId, input.calleeId);
+  const durationSec = input.status === 'COMPLETED' ? Math.max(0, Math.round(input.durationSec || 0)) : 0;
+  const kindLabel = input.mode === 'VIDEO' ? 'Video Call' : 'Voice Call';
+  const text =
+    input.status === 'COMPLETED'
+      ? `${kindLabel} · ${formatCallDurationShort(durationSec)}`
+      : input.status === 'DECLINED'
+      ? `Declined ${kindLabel}`
+      : input.status === 'NO_ANSWER'
+      ? `No answer · ${kindLabel}`
+      : `Missed ${kindLabel}`;
+  const ts = nowIso();
+  const msg: NormalChatMessage = {
+    id: `nmsg_${crypto.randomBytes(8).toString('hex')}`,
+    conversationId: conv.id,
+    senderId: input.callerId,
+    senderAhUid: input.callerAhUid || '',
+    senderDisplayName: (input.callerDisplayName || 'Trader').slice(0, 80),
+    senderAvatarUrl: (input.callerAvatarUrl || '').slice(0, 300),
+    content: text,
+    callMeta: {
+      mode: input.mode,
+      status: input.status,
+      durationSec,
+      callerId: input.callerId,
+    },
+    attachments: [],
+    replyToId: null,
+    replyToPreview: null,
+    forwardedFrom: null,
+    mentionedTraderIds: [],
+    deliveredTo: [input.callerId, input.calleeId],
+    readBy: [input.callerId],
+    reactions: {},
+    createdAt: ts,
+  };
+  db.messages.push(msg);
+  if (db.messages.length > 20_000) {
+    db.messages = db.messages.slice(-20_000);
+  }
+  const idx = db.conversations.findIndex((c) => c.id === conv.id);
+  if (idx >= 0) {
+    db.conversations[idx].lastMessageId = msg.id;
+    db.conversations[idx].lastMessageSenderId = msg.senderId;
+    db.conversations[idx].lastMessageAt = ts;
+    db.conversations[idx].lastMessagePreview = input.status === 'COMPLETED' ? `📞 ${text}` : `📵 ${text}`;
+    db.conversations[idx].updatedAt = ts;
+  }
+  saveDb();
+  return { conversation: idx >= 0 ? hydrateConversation(db.conversations[idx]) : conv, message: msg };
 }

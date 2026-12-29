@@ -102,15 +102,12 @@ function renderTextWithLinks(text: string) {
   return parts.map((part, idx) => {
     if (/^https?:\/\/[^\s]+$/.test(part)) {
       return (
-        <a
+        <span
           key={idx}
-          href={part}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="text-[#F5D76E] underline hover:text-[#FFD700] break-all"
+          className="text-[#F5D76E] underline decoration-[#D4AF37]/60 break-all select-all"
         >
           {part}
-        </a>
+        </span>
       );
     }
     return <React.Fragment key={idx}>{part}</React.Fragment>;

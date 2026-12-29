@@ -88,7 +88,6 @@ import SentimentAnalysisView from './components/SentimentAnalysisView';
 import AiAssistantView from './components/AiAssistantView';
 import AiAnalysisView from './components/AiAnalysisView';
 import SignalsView from './components/SignalsView';
-import VipChatView from './components/VipChatView';
 import NormalChatView from './components/NormalChatView';
 import VipCommunityView from './components/VipCommunityView';
 import YourProfileView from './components/YourProfileView';
@@ -152,6 +151,31 @@ function PersistentMeetingBanner({ onOpenMeeting }: { onOpenMeeting: () => void 
   );
 }
 
+function GroupCallBridge({ onOpenMeeting }: { onOpenMeeting: () => void }) {
+  const { meeting, startMeeting, joinMeeting } = useMeeting();
+  useEffect(() => {
+    const handler = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ mode?: 'VOICE' | 'VIDEO'; title?: string }>).detail || {};
+      const mode: 'VOICE' | 'VIDEO' = detail.mode === 'VIDEO' ? 'VIDEO' : 'VOICE';
+      const title = detail.title ? `${detail.title} ${mode === 'VIDEO' ? 'Video' : 'Voice'} Call` : 'AH Group Call';
+      void (async () => {
+        onOpenMeeting();
+        if (meeting && meeting.status === 'LIVE' && meeting.meetingType === mode) {
+          await joinMeeting(undefined, mode);
+        } else {
+          const started = await startMeeting({ title, meetingType: mode });
+          if (!started) {
+            await joinMeeting(undefined, mode);
+          }
+        }
+      })();
+    };
+    window.addEventListener('ah:open-group-call', handler as EventListener);
+    return () => window.removeEventListener('ah:open-group-call', handler as EventListener);
+  }, [meeting, startMeeting, joinMeeting, onOpenMeeting]);
+  return null;
+}
+
 interface AppSession {
   sub: string;
   role: 'TRADER' | 'ADMIN';
@@ -189,7 +213,6 @@ const TAB_LABELS: Record<SidebarTabId, string> = {
   analysis: 'AI Analysis Desk',
   signals: 'Trading Signals',
   chat: 'CHAT',
-  vipchat: 'VIP CHAT',
   vip: 'TRADERS',
   profile: 'YOUR PROFILE',
   calendar: 'Economic Calendar',
@@ -217,6 +240,7 @@ export default function App() {
       const params = new URLSearchParams(window.location.search);
       const rawTab = params.get('tab');
       if (rawTab === 'paper' || rawTab === 'backtesting' || rawTab === 'calculator') return 'dashboard';
+      if (rawTab === 'vipchat') return 'chat';
       const tab = rawTab as SidebarTabId | null;
       if (tab && tab in TAB_LABELS) return tab;
     } catch {
@@ -1344,11 +1368,11 @@ export default function App() {
                   markWsEventFresh(`vipmsg-${m.id}`) &&
                   shouldClaimNotificationEvent(`vipmsg-${m.id}`)
                 ) {
-                  const viewingVip = activeTabRef.current === 'vipchat' && !document.hidden;
+                  const viewingVip = activeTabRef.current === 'chat' && !document.hidden;
                   if (!viewingVip) {
                     pushNotification(
-                      `VIP Chat · ${m.senderName || 'Trader'}`,
-                      (m.text || '').trim().slice(0, 90) || 'New VIP message',
+                      `Chat · ${m.senderName || 'Trader'}`,
+                      (m.text || '').trim().slice(0, 90) || 'New message',
                       'info',
                       `vipmsg-${m.id}`
                     );
@@ -2210,7 +2234,7 @@ export default function App() {
     !isAdmin ? runtimePolicy?.sections?.[activeTab] : undefined;
 
   const isCurrentTabLocked = Boolean(
-    activeTab !== 'vipchat' && currentEvaluation && !currentEvaluation.allowed && runtimePolicy
+    currentEvaluation && !currentEvaluation.allowed && runtimePolicy
   );
 
   const renderMainContent = () => {
@@ -2497,20 +2521,6 @@ export default function App() {
           />
         );
 
-      case 'vipchat':
-        return (
-          <VipChatView
-            symbol={selectedSymbol}
-            timeframe={selectedTimeframe}
-            userAhUid={userProfile?.ahUid}
-            userDisplayName={userProfile?.displayName || session.displayName}
-            isAdmin={isAdmin}
-            runtimePolicy={runtimePolicy}
-            onRefreshPolicy={loadRuntimePolicy}
-            onOpenProfile={() => handleSelectTab('profile')}
-          />
-        );
-
       case 'vip':
         return (
           <VipCommunityView
@@ -2673,9 +2683,15 @@ export default function App() {
       wsConnected={wsConnected}
       sendWsMessage={sendMeetingWsMessage}
     >
+      <GroupCallBridge
+        onOpenMeeting={() => {
+          setVipSubTab('meeting');
+          handleSelectTab('vip');
+        }}
+      />
       <div
         className={`w-full bg-[#050505] text-[#F5F5F5] flex flex-col ${
-          isChartLayout || activeTab === 'chat' || activeTab === 'vipchat'
+          isChartLayout || activeTab === 'chat'
             ? 'h-[100dvh] min-h-0 overflow-hidden'
             : 'min-h-screen overflow-x-clip'
         }`}
@@ -2720,7 +2736,7 @@ export default function App() {
         <main
           className={`pt-12 pb-[calc(48px+env(safe-area-inset-bottom))] lg:pb-0 flex-1 flex flex-col min-w-0 min-h-0 w-full transition-all duration-200 ${
             sidebarExpanded ? 'lg:pl-52' : 'lg:pl-14'
-          } ${isChartLayout || activeTab === 'chat' || activeTab === 'vipchat' ? 'h-[100dvh] overflow-hidden' : 'min-h-screen overflow-x-hidden'}`}
+          } ${isChartLayout || activeTab === 'chat' ? 'h-[100dvh] overflow-hidden' : 'min-h-screen overflow-x-hidden'}`}
         >
           {runtimePolicy?.announcements && (
             <AdminAnnouncementBanner

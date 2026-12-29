@@ -11,9 +11,20 @@ export interface PushStatusState {
   supported: boolean;
   permission: NotificationPermission | 'unsupported';
   subscribed: boolean;
+  serverSubscriptionCount?: number;
   endpoint: string | null;
   vapidConfigured: boolean;
   error: string | null;
+}
+
+function keysMatch(existing: ArrayBuffer | null | undefined, expected: Uint8Array): boolean {
+  if (!existing) return false;
+  const view = new Uint8Array(existing);
+  if (view.length !== expected.length) return false;
+  for (let i = 0; i < view.length; i += 1) {
+    if (view[i] !== expected[i]) return false;
+  }
+  return true;
 }
 
 function urlBase64ToUint8Array(base64String: string): Uint8Array {
@@ -27,11 +38,23 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
   return outputArray;
 }
 
-async function waitForActiveSwRegistration(timeoutMs = 5000): Promise<ServiceWorkerRegistration | null> {
+async function waitForActiveSwRegistration(timeoutMs = 7000): Promise<ServiceWorkerRegistration | null> {
   if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return null;
   try {
-    const existing = await navigator.serviceWorker.getRegistration();
+    let existing = await navigator.serviceWorker.getRegistration();
     if (existing?.active) return existing;
+    if (!existing) {
+      // Explicit fallback registration if virtual:pwa-register hasn't completed yet
+      try {
+        existing = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+      } catch {
+        try {
+          existing = await navigator.serviceWorker.register('/dev-sw.js?dev-sw', { scope: '/', type: 'module' });
+        } catch {
+          // fall through to ready wait
+        }
+      }
+    }
     const ready = await Promise.race([
       navigator.serviceWorker.ready,
       new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
@@ -65,8 +88,9 @@ export async function getPushStatusState(): Promise<PushStatusState> {
   let subscribed = false;
   let endpoint: string | null = null;
   let vapidConfigured = false;
+  let serverSubscriptionCount = 0;
   try {
-    const reg = await waitForActiveSwRegistration(1500);
+    const reg = await waitForActiveSwRegistration(2000);
     const sub = reg ? await reg.pushManager.getSubscription() : null;
     if (sub) {
       subscribed = true;
@@ -76,7 +100,7 @@ export async function getPushStatusState(): Promise<PushStatusState> {
     // ignore SW read error
   }
   try {
-    const keyRes = await fetch('/api/push/vapid-public-key');
+    const keyRes = await fetch('/api/push/vapid-public-key', { cache: 'no-store' });
     if (keyRes.ok) {
       const data = (await keyRes.json()) as { publicKey?: string };
       vapidConfigured = Boolean(data?.publicKey);
@@ -84,10 +108,22 @@ export async function getPushStatusState(): Promise<PushStatusState> {
   } catch {
     // ignore network failure
   }
+  if (getSessionToken()) {
+    try {
+      const prefRes = await apiFetch<{ subscriptionCount?: number }>('/api/push/preferences');
+      serverSubscriptionCount = Number(prefRes?.subscriptionCount || 0);
+      if (serverSubscriptionCount === 0) {
+        subscribed = false;
+      }
+    } catch {
+      // ignore offline
+    }
+  }
   return {
     supported: true,
     permission: Notification.permission,
     subscribed,
+    serverSubscriptionCount,
     endpoint,
     vapidConfigured,
     error: null,
@@ -149,28 +185,63 @@ export async function enableBackgroundWebPush(): Promise<PushStatusState> {
     };
   }
 
+  const expectedKey = urlBase64ToUint8Array(keyData.publicKey);
   let sub = await reg.pushManager.getSubscription();
+  if (sub && !keysMatch(sub.options?.applicationServerKey, expectedKey)) {
+    // Stale subscription signed with a previous VAPID key — recreate cleanly
+    await sub.unsubscribe().catch(() => false);
+    sub = null;
+  }
   if (!sub) {
-    sub = await reg.pushManager.subscribe({
-      userVisibleOnly: true,
-      applicationServerKey: urlBase64ToUint8Array(keyData.publicKey) as BufferSource,
-    });
+    try {
+      sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: expectedKey as BufferSource,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to subscribe to push notifications.';
+      return {
+        supported: true,
+        permission,
+        subscribed: false,
+        serverSubscriptionCount: 0,
+        endpoint: null,
+        vapidConfigured: true,
+        error: msg,
+      };
+    }
   }
 
+  let serverSubscriptionCount = 0;
   if (getSessionToken()) {
-    await apiFetch('/api/push/subscribe', {
-      method: 'POST',
-      body: JSON.stringify({
-        subscription: sub.toJSON(),
-        preferences: loadRingtoneSettings(),
-      }),
-    });
+    try {
+      const saveRes = await apiFetch<{ subscriptionCount?: number }>('/api/push/subscribe', {
+        method: 'POST',
+        body: JSON.stringify({
+          subscription: sub.toJSON(),
+          preferences: loadRingtoneSettings(),
+        }),
+      });
+      serverSubscriptionCount = Number(saveRes?.subscriptionCount || 0);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to register push subscription on server.';
+      return {
+        supported: true,
+        permission,
+        subscribed: false,
+        serverSubscriptionCount: 0,
+        endpoint: sub.endpoint,
+        vapidConfigured: true,
+        error: msg,
+      };
+    }
   }
 
   return {
     supported: true,
     permission,
     subscribed: true,
+    serverSubscriptionCount,
     endpoint: sub.endpoint,
     vapidConfigured: true,
     error: null,

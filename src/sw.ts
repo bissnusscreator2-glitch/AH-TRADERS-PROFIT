@@ -109,6 +109,7 @@ self.addEventListener('push', (event: SwPushEvent) => {
     badge,
     tag,
     renotify: true,
+    silent: false,
     requireInteraction: isCall || Boolean(payload.requireInteraction),
     vibrate: Array.isArray(payload.vibrate)
       ? (payload.vibrate as number[])
@@ -124,14 +125,14 @@ self.addEventListener('push', (event: SwPushEvent) => {
       callMode: payload.callMode,
       declineToken: payload.declineToken,
     },
-    ...(isCall
+    ...(isCall && payload.actions !== undefined
+      ? { actions: payload.actions as Array<{ action: string; title: string }> }
+      : isCall
       ? {
-          actions: Array.isArray(payload.actions)
-            ? (payload.actions as Array<{ action: string; title: string }>)
-            : [
-                { action: 'accept', title: 'Answer Call' },
-                { action: 'decline', title: 'Decline' },
-              ],
+          actions: [
+            { action: 'accept', title: 'Answer' },
+            { action: 'decline', title: 'Decline' },
+          ],
         }
       : {}),
   };

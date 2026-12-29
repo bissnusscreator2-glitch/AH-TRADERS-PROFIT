@@ -97,7 +97,7 @@ import { AdminFirebaseModule } from './AdminFirebaseModule';
 import { AdminMeetingModule } from './AdminMeetingModule';
 import { AdminAiLockModule } from './AdminAiLockModule';
 import { AdminUserChatSupportModule } from './AdminUserChatSupportModule';
-import { AdminVipChatControlModule } from './AdminVipChatControlModule';
+import { AdminNormalChatControlModule } from './AdminNormalChatControlModule';
 import { AdminLockPaidByUidModule } from './AdminLockPaidByUidModule';
 import AdminIdeWorkspace from './AdminIdeWorkspace';
 import AdminConnectivityCenter from './AdminConnectivityCenter';
@@ -161,7 +161,7 @@ const ALL_MODULES: AdminModuleDef[] = [
   { id: '24b_meeting', num: '24B', label: 'Meeting Room', group: 'AI & Comms', perm: 'comms.manage', icon: Radio },
   { id: '25_support', num: '25', label: 'Support Tickets', group: 'AI & Comms', perm: 'comms.manage', icon: LifeBuoy },
   { id: '25b_user_chat_support', num: '25B', label: 'USER CHAT SUPPORT', group: 'AI & Comms', perm: 'comms.manage', icon: MessageSquare },
-  { id: '25c_vip_chat_control', num: '25C', label: 'VIP CHAT CONTROL', group: 'AI & Comms', perm: 'lock.manage', icon: Crown },
+  { id: '25c_vip_chat_control', num: '25C', label: 'CHAT & GROUPS', group: 'AI & Comms', perm: 'lock.manage', icon: MessageSquare },
 
   { id: '26_branding', num: '26', label: 'App Branding', group: 'System & Security', perm: 'settings.manage', icon: Settings },
   { id: '27_maintenance', num: '27', label: 'Maintenance Mode', group: 'System & Security', perm: 'maintenance.manage', icon: Wrench },
@@ -418,7 +418,7 @@ export default function MasterAdminControlCenter({
       case '25b_user_chat_support':
         return <AdminUserChatSupportModule onUnreadChanged={setUnreadSupportCount} />;
       case '25c_vip_chat_control':
-        return <AdminVipChatControlModule onPolicyUpdated={onPolicyUpdated} />;
+        return <AdminNormalChatControlModule onPolicyUpdated={onPolicyUpdated} />;
       case '26_branding':
         return <BrandingSettingsModule onPolicyUpdated={onPolicyUpdated} />;
       case '27_maintenance':

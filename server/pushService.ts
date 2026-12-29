@@ -256,6 +256,12 @@ export interface PushPayloadInput {
   actions?: Array<{ action: string; title: string }>;
 }
 
+export function getPushSubscriptionCount(traderId: string): number {
+  if (!traderId) return 0;
+  loadStore();
+  return traderPushMap.get(traderId)?.subscriptions.length || 0;
+}
+
 export async function sendPushToTrader(
   traderId: string,
   category: PushNotificationCategory,
@@ -317,7 +323,12 @@ export async function sendPushToTrader(
           typeof err === 'object' && err !== null && 'statusCode' in err
             ? Number((err as { statusCode?: number }).statusCode)
             : 0;
-        if (statusCode === 404 || statusCode === 410) {
+        const bodyMsg =
+          typeof err === 'object' && err !== null && 'body' in err
+            ? String((err as { body?: unknown }).body || '').slice(0, 140)
+            : '';
+        console.warn(`[Push] sendNotification failed trader=${traderId} category=${category} status=${statusCode} ${bodyMsg}`);
+        if (statusCode === 404 || statusCode === 410 || statusCode === 403 || statusCode === 401) {
           expiredEndpoints.add(sub.endpoint);
         }
       }
