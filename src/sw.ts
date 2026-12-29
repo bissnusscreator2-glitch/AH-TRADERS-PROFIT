@@ -56,6 +56,7 @@ self.addEventListener('install', (event: { waitUntil(p: Promise<unknown>): void 
           // Skip transient precache item failures
         }
       }
+      await self.skipWaiting();
     })
   );
 });
@@ -121,6 +122,7 @@ self.addEventListener('push', (event: SwPushEvent) => {
       callerId: payload.callerId,
       callerName: payload.callerName,
       callMode: payload.callMode,
+      declineToken: payload.declineToken,
     },
     ...(isCall
       ? {
@@ -142,34 +144,68 @@ self.addEventListener('notificationclick', (event: SwNotificationClickEvent) => 
   const data = event.notification.data || {};
   const action = event.action || '';
   const callId = typeof data.callId === 'string' ? data.callId : '';
+  const callMode = data.callMode === 'VIDEO' ? 'VIDEO' : 'VOICE';
+  const callerId = typeof data.callerId === 'string' ? data.callerId : '';
+  const callerName = typeof data.callerName === 'string' ? data.callerName : '';
+  const declineToken = typeof data.declineToken === 'string' ? data.declineToken : '';
   const baseUrl = typeof data.url === 'string' && data.url ? data.url : '/';
 
   let targetPath = baseUrl;
   if (callId) {
     const sep = targetPath.includes('?') ? '&' : '?';
-    targetPath = `${targetPath}${sep}callId=${encodeURIComponent(callId)}${
-      action ? `&callAction=${encodeURIComponent(action)}` : ''
+    targetPath = `${targetPath}${sep}callId=${encodeURIComponent(callId)}&callMode=${encodeURIComponent(callMode)}${
+      action ? `&callAction=${encodeURIComponent(action)}` : '&callAction=accept'
     }`;
   }
 
   event.waitUntil(
-    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (clientList) => {
+    (async () => {
+      if (action === 'decline' && callId) {
+        if (declineToken) {
+          try {
+            await fetch('/api/direct-call/decline-push', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ callId, declineToken }),
+            });
+          } catch {
+            // ignore network errors on background decline
+          }
+        }
+        const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+        for (const client of clients) {
+          if (client.url.includes(self.location.origin)) {
+            client.postMessage?.({
+              type: 'AH_PUSH_CLICK',
+              action: 'decline',
+              callId,
+              callMode,
+              callerId,
+              callerName,
+              url: targetPath,
+            });
+          }
+        }
+        return;
+      }
+
+      const clientList = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
       for (const client of clientList) {
         if (client.url.includes(self.location.origin) && typeof client.focus === 'function') {
           await client.focus();
           client.postMessage?.({
             type: 'AH_PUSH_CLICK',
-            action,
+            action: action || 'accept',
             callId,
+            callMode,
+            callerId,
+            callerName,
             url: targetPath,
           });
           return;
         }
       }
-      if (action === 'decline' && callId) {
-        return;
-      }
       await self.clients.openWindow(targetPath);
-    })
+    })()
   );
 });

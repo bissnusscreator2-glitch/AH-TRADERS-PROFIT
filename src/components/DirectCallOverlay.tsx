@@ -138,6 +138,10 @@ export default function DirectCallOverlay({ currentUserId, sendWsMessage }: Dire
   const remoteAnalyserRef = useRef<AnalyserNode | null>(null);
   const audioPrimedRef = useRef(false);
   const seenCallSigIdsRef = useRef<Set<string>>(new Set());
+  const pendingOfferRef = useRef<{ callId: string; sdp: RTCSessionDescriptionInit } | null>(null);
+  const lastIceRestartAtRef = useRef(0);
+  const offerRetryTimerRef = useRef<number | null>(null);
+  const handledPushCallIdsRef = useRef<Set<string>>(new Set());
 
   const sendCallSignal = useCallback(
     async (
@@ -160,7 +164,9 @@ export default function DirectCallOverlay({ currentUserId, sendWsMessage }: Dire
         }
       }
       const wsSent = sendWsMessage({ type, payload: normalized });
-      if (type === 'call:rtc_ice' && wsSent) {
+      const activePhase = callRef.current?.phase;
+      // Mirror ICE candidates over HTTPS while call isn't connected so silent proxy WS stalls never break audio/video
+      if (type === 'call:rtc_ice' && wsSent && activePhase === 'CONNECTED') {
         return { ok: true, wsDelivered: 1 };
       }
       try {
@@ -379,7 +385,13 @@ export default function DirectCallOverlay({ currentUserId, sendWsMessage }: Dire
       remoteAudioRef.current.removeAttribute('src');
       audioPrimedRef.current = false;
     }
+    if (offerRetryTimerRef.current !== null) {
+      window.clearTimeout(offerRetryTimerRef.current);
+      offerRetryTimerRef.current = null;
+    }
     pendingIceRef.current = [];
+    pendingOfferRef.current = null;
+    lastIceRestartAtRef.current = 0;
     setRemoteVideoStream(null);
     setLocalVideoStream(null);
     setAudioBlocked(false);
@@ -549,14 +561,17 @@ export default function DirectCallOverlay({ currentUserId, sendWsMessage }: Dire
 
   const triggerIceRestart = useCallback(
     async (pc: RTCPeerConnection, activeCall: DirectCallSession) => {
-      if (iceRetryCountRef.current >= 2 || pc.signalingState !== 'stable') return;
+      const nowMs = Date.now();
+      if (nowMs - lastIceRestartAtRef.current < 4500 || pc.signalingState !== 'stable') return;
+      lastIceRestartAtRef.current = nowMs;
       iceRetryCountRef.current += 1;
       setCall((prev) =>
         prev && prev.callId === activeCall.callId
-          ? { ...prev, statusNote: `Reconnecting audio (${iceRetryCountRef.current}/2)...` }
+          ? { ...prev, statusNote: 'Reconnecting audio...' }
           : prev
       );
       try {
+        pc.restartIce?.();
         const offer = await pc.createOffer({ iceRestart: true });
         await pc.setLocalDescription(offer);
         void sendCallSignal('call:rtc_offer', {
@@ -645,17 +660,24 @@ export default function DirectCallOverlay({ currentUserId, sendWsMessage }: Dire
             }, 3000);
           }
         } else if (st === 'failed' || ice === 'failed') {
-          if (iceRetryCountRef.current < 2 && activeCall.isCaller) {
-            void triggerIceRestart(pc, activeCall);
-          } else {
-            const note = turnConfiguredRef.current
-              ? 'Connection failed (Firewall/Relay unreachable)'
-              : 'Cross-network ICE failed (STUN only — configure TURN relay for separate mobile/Wi-Fi networks)';
-            finishCallWithNotice(note);
-            void sendCallSignal('call:end', {
-              callId: activeCall.callId,
-              targetTraderId: activeCall.peer.traderId,
-            });
+          setCall((prev) =>
+            prev && prev.callId === activeCall.callId
+              ? { ...prev, statusNote: 'Still negotiating network...' }
+              : prev
+          );
+          if (iceRecoveryTimerRef.current === null && activeCall.isCaller) {
+            const delayMs = Math.min(8000, 2000 + iceRetryCountRef.current * 1500);
+            iceRecoveryTimerRef.current = window.setTimeout(() => {
+              iceRecoveryTimerRef.current = null;
+              if (
+                pcRef.current === pc &&
+                pc.connectionState !== 'connected' &&
+                pc.iceConnectionState !== 'connected' &&
+                pc.iceConnectionState !== 'completed'
+              ) {
+                void triggerIceRestart(pc, activeCall);
+              }
+            }, delayMs);
           }
         }
       };
@@ -747,6 +769,7 @@ export default function DirectCallOverlay({ currentUserId, sendWsMessage }: Dire
         phase: 'OUTGOING',
         statusNote: 'Requesting mic & calling...',
       };
+      callRef.current = nextCall;
       setCall(nextCall);
 
       try {
@@ -765,7 +788,7 @@ export default function DirectCallOverlay({ currentUserId, sendWsMessage }: Dire
         if (invRes.wsDelivered === 0) {
           setCall((prev) =>
             prev && prev.callId === callId && prev.phase === 'OUTGOING'
-              ? { ...prev, statusNote: 'Ringing (waiting for user to come online)...' }
+              ? { ...prev, statusNote: 'Ringing (push notification sent)...' }
               : prev
           );
         }
@@ -775,7 +798,7 @@ export default function DirectCallOverlay({ currentUserId, sendWsMessage }: Dire
             void sendCallSignal('call:cancel', { callId, targetTraderId: cur.peer.traderId });
             finishCallWithNotice('No answer');
           }
-        }, 45_000);
+        }, 62_000);
       } catch (err) {
         finishCallWithNotice(formatMediaError(err));
       }
@@ -811,11 +834,33 @@ export default function DirectCallOverlay({ currentUserId, sendWsMessage }: Dire
         phase: 'CONNECTING',
         statusNote: 'Connecting audio...',
       };
+      callRef.current = updatedCall;
       setCall(updatedCall);
 
       try {
         const stream = await acquireCallMedia(finalMode, 'user');
-        createPeerForCall(updatedCall, stream);
+        const pc = createPeerForCall(updatedCall, stream);
+        // Apply any early SDP offer that arrived while the mic permission / stream was opening
+        if (pendingOfferRef.current && pendingOfferRef.current.callId === cur.callId) {
+          const earlyOffer = pendingOfferRef.current.sdp;
+          pendingOfferRef.current = null;
+          try {
+            await pc.setRemoteDescription(new RTCSessionDescription(earlyOffer));
+            const queued = pendingIceRef.current.splice(0, pendingIceRef.current.length);
+            for (const cand of queued) {
+              await pc.addIceCandidate(cand).catch(() => undefined);
+            }
+            const answer = await pc.createAnswer();
+            await pc.setLocalDescription(answer);
+            void sendCallSignal('call:rtc_answer', {
+              callId: cur.callId,
+              targetTraderId: cur.peer.traderId,
+              sdp: pc.localDescription || answer,
+            });
+          } catch {
+            // Caller retry loop will resend a fresh offer automatically
+          }
+        }
         await sendCallSignal('call:accept', {
           callId: cur.callId,
           targetTraderId: cur.peer.traderId,
@@ -990,6 +1035,7 @@ export default function DirectCallOverlay({ currentUserId, sendWsMessage }: Dire
             phase: 'INCOMING',
             statusNote: p.mode === 'VIDEO' ? 'Incoming video call' : 'Incoming voice call',
           };
+          callRef.current = incoming;
           setCall(incoming);
           const rtCfg = loadRingtoneSettings();
           startRinging(rtCfg.callRingtoneId);
@@ -998,7 +1044,7 @@ export default function DirectCallOverlay({ currentUserId, sendWsMessage }: Dire
             if (latest && latest.callId === incoming.callId && latest.phase === 'INCOMING') {
               finishCallWithNotice('Missed call');
             }
-          }, 45_000);
+          }, 62_000);
           break;
         }
         case 'call:accept': {
@@ -1008,44 +1054,59 @@ export default function DirectCallOverlay({ currentUserId, sendWsMessage }: Dire
             window.clearTimeout(ringTimerRef.current);
             ringTimerRef.current = null;
           }
-          setCall((prev) => (prev ? { ...prev, phase: 'CONNECTING', statusNote: 'Connecting audio...' } : prev));
+          const connecting: DirectCallSession = { ...cur, phase: 'CONNECTING', statusNote: 'Connecting audio...' };
+          callRef.current = connecting;
+          setCall(connecting);
           const pc = pcRef.current;
           if (pc) {
-            try {
-              const offer = await pc.createOffer({
-                offerToReceiveAudio: true,
-                offerToReceiveVideo: cur.mode === 'VIDEO',
-              });
-              await pc.setLocalDescription(offer);
-              void sendCallSignal('call:rtc_offer', {
-                callId: cur.callId,
-                targetTraderId: cur.peer.traderId,
-                sdp: pc.localDescription || offer,
-              });
-              // Resend offer automatically if the callee hasn't returned an SDP answer yet
-              for (const delayMs of [2500, 5500]) {
-                window.setTimeout(() => {
-                  const latest = callRef.current;
-                  if (
-                    latest &&
-                    latest.callId === cur.callId &&
-                    latest.phase === 'CONNECTING' &&
-                    pcRef.current === pc &&
-                    pc.signalingState === 'have-local-offer' &&
-                    !pc.remoteDescription &&
-                    pc.localDescription
-                  ) {
-                    void sendCallSignal('call:rtc_offer', {
-                      callId: cur.callId,
-                      targetTraderId: cur.peer.traderId,
-                      sdp: pc.localDescription,
-                    });
-                  }
-                }, delayMs);
+            const sendOfferWithRetry = async () => {
+              if (!pcRef.current || pcRef.current !== pc) return;
+              if (pc.remoteDescription && (pc.connectionState === 'connected' || pc.iceConnectionState === 'connected')) {
+                return;
               }
-            } catch {
-              finishCallWithNotice('Handshake failed');
-            }
+              if (pc.signalingState === 'have-local-offer' && pc.localDescription && !pc.remoteDescription) {
+                void sendCallSignal('call:rtc_offer', {
+                  callId: cur.callId,
+                  targetTraderId: cur.peer.traderId,
+                  sdp: pc.localDescription,
+                });
+              } else if (pc.signalingState === 'stable') {
+                try {
+                  let offer: RTCSessionDescriptionInit;
+                  try {
+                    offer = await pc.createOffer({
+                      offerToReceiveAudio: true,
+                      offerToReceiveVideo: cur.mode === 'VIDEO',
+                    });
+                  } catch {
+                    offer = await pc.createOffer();
+                  }
+                  await pc.setLocalDescription(offer);
+                  void sendCallSignal('call:rtc_offer', {
+                    callId: cur.callId,
+                    targetTraderId: cur.peer.traderId,
+                    sdp: pc.localDescription || offer,
+                  });
+                } catch {
+                  // Keep retrying instead of killing the call
+                }
+              }
+              if (offerRetryTimerRef.current !== null) window.clearTimeout(offerRetryTimerRef.current);
+              offerRetryTimerRef.current = window.setTimeout(() => {
+                offerRetryTimerRef.current = null;
+                const latest = callRef.current;
+                if (
+                  latest &&
+                  latest.callId === cur.callId &&
+                  latest.phase === 'CONNECTING' &&
+                  pcRef.current === pc &&
+                  !pc.remoteDescription
+                ) {
+                  void sendOfferWithRetry();
+                }
+              }, 2600);
+            };
+            void sendOfferWithRetry();
           }
           break;
         }
@@ -1067,25 +1128,34 @@ export default function DirectCallOverlay({ currentUserId, sendWsMessage }: Dire
           break;
         }
         case 'call:rtc_offer': {
-          if (!cur || cur.callId !== p.callId || !pcRef.current) return;
+          if (!cur || cur.callId !== p.callId || !p.sdp) return;
           const pc = pcRef.current;
-          if (p.sdp) {
-            try {
-              if (pc.signalingState === 'have-local-offer') {
-                await pc.setLocalDescription({ type: 'rollback' });
-              }
-              await pc.setRemoteDescription(new RTCSessionDescription(p.sdp));
-              await flushIce(pc);
-              const answer = await pc.createAnswer();
-              await pc.setLocalDescription(answer);
-              void sendCallSignal('call:rtc_answer', {
-                callId: cur.callId,
-                targetTraderId: cur.peer.traderId,
-                sdp: pc.localDescription || answer,
-              });
-            } catch {
-              // ignore duplicate/stale offer race
+          if (!pc) {
+            // Buffer offer arriving while callee's mic/camera is still opening after clicking Answer
+            pendingOfferRef.current = { callId: String(p.callId), sdp: p.sdp as RTCSessionDescriptionInit };
+            return;
+          }
+          if (
+            cur.phase === 'CONNECTED' &&
+            (pc.connectionState === 'connected' || pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed')
+          ) {
+            return;
+          }
+          try {
+            if (pc.signalingState === 'have-local-offer') {
+              await pc.setLocalDescription({ type: 'rollback' }).catch(() => undefined);
             }
+            await pc.setRemoteDescription(new RTCSessionDescription(p.sdp));
+            await flushIce(pc);
+            const answer = await pc.createAnswer();
+            await pc.setLocalDescription(answer);
+            void sendCallSignal('call:rtc_answer', {
+              callId: cur.callId,
+              targetTraderId: cur.peer.traderId,
+              sdp: pc.localDescription || answer,
+            });
+          } catch {
+            // ignore duplicate/stale offer race
           }
           break;
         }
@@ -1163,6 +1233,109 @@ export default function DirectCallOverlay({ currentUserId, sendWsMessage }: Dire
       teardownMediaAndPeer();
     };
   }, [teardownMediaAndPeer]);
+
+  // Wake up / auto-answer / decline incoming calls when opened from an OS Push Notification
+  useEffect(() => {
+    if (!currentUserId) return;
+
+    const handlePendingCall = async (targetCallId?: string, action?: string) => {
+      try {
+        const res = await apiFetch<{
+          pending?: {
+            callId: string;
+            mode: 'VOICE' | 'VIDEO';
+            fromTraderId: string;
+            fromDisplayName: string;
+            fromAhUid?: string;
+            fromAvatarUrl?: string;
+          } | null;
+        }>('/api/direct-call/pending');
+        const pending = res?.pending;
+        if (!pending) return;
+        if (targetCallId && pending.callId !== targetCallId) return;
+        if (action === 'decline') {
+          void sendCallSignal('call:reject', {
+            callId: pending.callId,
+            targetTraderId: pending.fromTraderId,
+            reason: 'declined',
+          });
+          if (callRef.current?.callId === pending.callId) {
+            finishCallWithNotice('Declined');
+          }
+          return;
+        }
+        const cur = callRef.current;
+        if (!cur || cur.phase === 'IDLE' || cur.phase === 'ENDED') {
+          const incoming: DirectCallSession = {
+            callId: pending.callId,
+            mode: pending.mode === 'VIDEO' ? 'VIDEO' : 'VOICE',
+            peer: {
+              traderId: pending.fromTraderId,
+              displayName: pending.fromDisplayName || 'Trader',
+              ahUid: pending.fromAhUid || undefined,
+              avatarUrl: pending.fromAvatarUrl || undefined,
+            },
+            isCaller: false,
+            phase: 'INCOMING',
+            statusNote: pending.mode === 'VIDEO' ? 'Incoming video call' : 'Incoming voice call',
+          };
+          callRef.current = incoming;
+          setCall(incoming);
+          if (action === 'accept') {
+            if (!handledPushCallIdsRef.current.has(pending.callId)) {
+              handledPushCallIdsRef.current.add(pending.callId);
+              void acceptIncomingCall(pending.mode === 'VIDEO');
+            }
+          } else {
+            const rtCfg = loadRingtoneSettings();
+            startRinging(rtCfg.callRingtoneId);
+          }
+        } else if (cur.callId === pending.callId && cur.phase === 'INCOMING' && action === 'accept') {
+          if (!handledPushCallIdsRef.current.has(pending.callId)) {
+            handledPushCallIdsRef.current.add(pending.callId);
+            void acceptIncomingCall(cur.mode === 'VIDEO');
+          }
+        }
+      } catch {
+        // ignore transient pending call check failure
+      }
+    };
+
+    try {
+      const url = new URL(window.location.href);
+      const qCallId = url.searchParams.get('callId') || '';
+      const qAction = url.searchParams.get('callAction') || '';
+      if (qCallId) {
+        url.searchParams.delete('callId');
+        url.searchParams.delete('callAction');
+        url.searchParams.delete('callMode');
+        window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+        void handlePendingCall(qCallId, qAction || 'accept');
+      } else {
+        void handlePendingCall();
+      }
+    } catch {
+      void handlePendingCall();
+    }
+
+    const onPushAction = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ callId?: string; action?: string }>).detail;
+      if (detail?.callId) {
+        void handlePendingCall(detail.callId, detail.action || 'accept');
+      }
+    };
+    const onVis = () => {
+      if (!document.hidden) {
+        void handlePendingCall();
+      }
+    };
+    window.addEventListener('ah:push-call-action', onPushAction);
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.removeEventListener('ah:push-call-action', onPushAction);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [acceptIncomingCall, currentUserId, finishCallWithNotice, sendCallSignal]);
 
   const fmtTimer = (sec: number) => {
     const m = Math.floor(sec / 60);

@@ -252,6 +252,7 @@ export interface PushPayloadInput {
   callerId?: string;
   callerName?: string;
   callMode?: 'VOICE' | 'VIDEO';
+  declineToken?: string;
   actions?: Array<{ action: string; title: string }>;
 }
 
@@ -284,6 +285,7 @@ export async function sendPushToTrader(
     callerId: payload.callerId,
     callerName: payload.callerName,
     callMode: payload.callMode,
+    declineToken: payload.declineToken,
     actions: payload.actions,
   });
 
@@ -304,7 +306,7 @@ export async function sendPushToTrader(
           },
           bodyJson,
           {
-            TTL: category === 'calls' ? 45 : 3600,
+            TTL: category === 'calls' ? 65 : 3600,
             urgency: category === 'calls' ? 'high' : 'normal',
           }
         );

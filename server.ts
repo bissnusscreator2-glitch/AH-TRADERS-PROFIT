@@ -5225,6 +5225,69 @@ app.get('/api/direct-call/signals', requireSession, (req: AuthedRequest, res) =>
   res.json({ ok: true, signals: fresh.map(({ sigId, type, payload }) => ({ sigId, type, payload })) });
 });
 
+app.get('/api/direct-call/pending', requireSession, (req: AuthedRequest, res) => {
+  const viewerId = req.session!.sub;
+  const now = Date.now();
+  let pending: {
+    callId: string;
+    mode: 'VOICE' | 'VIDEO';
+    fromTraderId: string;
+    fromDisplayName: string;
+    fromAhUid: string;
+    fromAvatarUrl: string;
+    createdAtMs: number;
+  } | null = null;
+  for (const [id, c] of activeDirectCalls.entries()) {
+    if (c.status === 'RINGING' && now - c.createdAtMs > 70_000) {
+      clearDirectCallEntry(id);
+      continue;
+    }
+    if (c.status === 'RINGING' && c.calleeId === viewerId) {
+      const callerProfile = getUserProfile(c.callerId);
+      pending = {
+        callId: c.callId,
+        mode: c.mode,
+        fromTraderId: c.callerId,
+        fromDisplayName: callerProfile.displayName || 'Trader',
+        fromAhUid: callerProfile.ahUid || '',
+        fromAvatarUrl: callerProfile.avatarUrl || '',
+        createdAtMs: c.createdAtMs,
+      };
+      break;
+    }
+  }
+  res.json({ ok: true, pending });
+});
+
+app.post('/api/direct-call/decline-push', (req, res) => {
+  const callId = typeof req.body?.callId === 'string' ? req.body.callId.trim().slice(0, 96) : '';
+  const declineToken = typeof req.body?.declineToken === 'string' ? req.body.declineToken.trim().slice(0, 128) : '';
+  if (!callId || !declineToken) {
+    res.status(400).json({ ok: false, error: 'Missing callId or declineToken.' });
+    return;
+  }
+  const entry = activeDirectCalls.get(callId);
+  if (!entry || !entry.declineToken) {
+    res.status(404).json({ ok: false, error: 'Call not found.' });
+    return;
+  }
+  const a = Buffer.from(entry.declineToken, 'utf8');
+  const b = Buffer.from(declineToken, 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    res.status(403).json({ ok: false, error: 'Invalid token.' });
+    return;
+  }
+  const callerId = entry.callerId;
+  const calleeId = entry.calleeId;
+  clearDirectCallEntry(callId);
+  deliverDirectCallPacket(callerId, 'call:reject', {
+    callId,
+    fromTraderId: calleeId,
+    reason: 'declined',
+  });
+  res.json({ ok: true });
+});
+
 app.post('/api/meeting/end', requireSession, (req: AuthedRequest, res) => {
   const traderId = req.session!.sub;
   const profile = getUserProfile(traderId);
@@ -6398,6 +6461,7 @@ const activeDirectCalls = new Map<
     mode: 'VOICE' | 'VIDEO';
     status: 'RINGING' | 'CONNECTED';
     createdAtMs: number;
+    declineToken?: string;
     timer?: ReturnType<typeof setTimeout>;
   }
 >();
@@ -6412,8 +6476,8 @@ function clearDirectCallEntry(callId: string) {
 function isTraderInDirectCall(traderId: string): boolean {
   const now = Date.now();
   for (const [id, c] of activeDirectCalls.entries()) {
-    // Auto-expire stuck ringing (>55s) or abandoned connected (>2h) entries so users are never permanently busy
-    if ((c.status === 'RINGING' && now - c.createdAtMs > 55_000) || now - c.createdAtMs > 2 * 3600_000) {
+    // Auto-expire stuck ringing (>70s) or abandoned connected (>2h) entries so users are never permanently busy
+    if ((c.status === 'RINGING' && now - c.createdAtMs > 70_000) || now - c.createdAtMs > 2 * 3600_000) {
       clearDirectCallEntry(id);
       continue;
     }
@@ -6481,6 +6545,7 @@ function relayDirectCallSignal(
       return { ok: false, statusCode: 409, reason: 'busy' };
     }
     const callerProfile = getUserProfile(senderId);
+    const declineToken = crypto.randomBytes(16).toString('hex');
     const timer = setTimeout(() => {
       const cur = activeDirectCalls.get(callId);
       if (cur && cur.status === 'RINGING') {
@@ -6488,7 +6553,7 @@ function relayDirectCallSignal(
         deliverDirectCallPacket(cur.callerId, 'call:cancel', { callId, reason: 'timeout' });
         deliverDirectCallPacket(cur.calleeId, 'call:cancel', { callId, reason: 'timeout' });
       }
-    }, 50_000);
+    }, 65_000);
     activeDirectCalls.set(callId, {
       callId,
       callerId: senderId,
@@ -6496,6 +6561,7 @@ function relayDirectCallSignal(
       mode,
       status: 'RINGING',
       createdAtMs: Date.now(),
+      declineToken,
       timer,
     });
     const callerName = callerProfile.displayName || senderDisplayName || 'Trader';
@@ -6517,6 +6583,7 @@ function relayDirectCallSignal(
       callerId: senderId,
       callerName,
       callMode: mode,
+      declineToken,
     });
     return { ok: true, statusCode: 200, sigId, wsDelivered };
   }

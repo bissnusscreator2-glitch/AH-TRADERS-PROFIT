@@ -1832,6 +1832,33 @@ export default function App() {
     }
   }, [pushNotification]);
 
+  // Keep background Web Push active for closed-tab / locked-screen call & message alerts
+  useEffect(() => {
+    if (!session?.sub) return;
+    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
+      void enableBackgroundWebPush().catch(() => undefined);
+    }
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    const onSwMessage = (event: MessageEvent) => {
+      const data = event.data as { type?: string; action?: string; callId?: string; callMode?: string } | null;
+      if (data?.type !== 'AH_PUSH_CLICK') return;
+      if (data.callId) {
+        if (data.action !== 'decline') {
+          setActiveTab('chat');
+        }
+        window.dispatchEvent(
+          new CustomEvent('ah:push-call-action', {
+            detail: { callId: data.callId, action: data.action || 'accept', callMode: data.callMode },
+          })
+        );
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', onSwMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener('message', onSwMessage);
+    };
+  }, [session?.sub]);
+
   const handleGoogleSync = useCallback(async () => {
     try {
       const cred = await signInWithGooglePopup();

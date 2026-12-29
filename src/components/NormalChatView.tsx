@@ -639,12 +639,30 @@ export default function NormalChatView({
       }
     };
 
+    const handleReconnect = () => {
+      void loadBootstrap();
+      if (activeConvIdRef.current) {
+        void loadConversationMessages(activeConvIdRef.current);
+      }
+    };
+
+    const syncInterval = window.setInterval(() => {
+      if (document.hidden) return;
+      void loadBootstrap();
+      if (activeConvIdRef.current) {
+        void loadConversationMessages(activeConvIdRef.current);
+      }
+    }, 4500);
+
     window.addEventListener('ah-normal-chat-ws', handleChatEvent);
+    window.addEventListener('ah:ws-reconnected', handleReconnect);
     document.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener('focus', handleActivity);
 
     return () => {
+      window.clearInterval(syncInterval);
       window.removeEventListener('ah-normal-chat-ws', handleChatEvent);
+      window.removeEventListener('ah:ws-reconnected', handleReconnect);
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('focus', handleActivity);
     };
