@@ -1,11 +1,9 @@
 import React from 'react';
 import {
   Activity,
-  BarChart3,
   Bell,
   BookOpen,
   Bot,
-  Calculator,
   CalendarClock,
   CandlestickChart,
   ChevronLeft,
@@ -36,7 +34,6 @@ export type SidebarTabId =
   | 'sentiment'
   | 'fusion'
   | 'charts'
-  | 'backtesting'
   | 'assistant'
   | 'analysis'
   | 'signals'
@@ -44,7 +41,6 @@ export type SidebarTabId =
   | 'vipchat'
   | 'vip'
   | 'profile'
-  | 'calculator'
   | 'calendar'
   | 'journal'
   | 'indicators'
@@ -64,6 +60,7 @@ interface TerminalSidebarProps {
   expanded: boolean;
   mobileOpen?: boolean;
   unreadNotifications: number;
+  unreadChatCount?: number;
   activeSignalsCount: number;
   isAdmin: boolean;
   sectionPolicies?: Record<string, SectionEvaluationResult>;
@@ -76,6 +73,7 @@ export default function TerminalSidebar({
   activeTab,
   expanded,
   unreadNotifications,
+  unreadChatCount = 0,
   activeSignalsCount,
   isAdmin,
   sectionPolicies,
@@ -91,15 +89,13 @@ export default function TerminalSidebar({
     { id: 'sentiment', label: 'SENTIMENT ANALYSIS', icon: Gauge },
     { id: 'fusion', label: 'AH FUSION ENGINE', icon: Cpu },
     { id: 'charts', label: 'Live Charts', icon: CandlestickChart },
-    { id: 'backtesting', label: 'BACKTESTING', icon: BarChart3 },
     { id: 'assistant', label: 'AI Assistant', icon: Bot },
     { id: 'analysis', label: 'AI Analysis', icon: Sparkles },
     { id: 'signals', label: 'Trading Signals', icon: Activity, badge: activeSignalsCount || undefined },
-    { id: 'chat', label: 'CHAT', icon: MessageSquare },
+    { id: 'chat', label: 'CHAT', icon: MessageSquare, badge: unreadChatCount || undefined },
     { id: 'vipchat', label: 'VIP CHAT', icon: Crown },
     { id: 'vip', label: 'TRADERS', icon: Sparkles },
     { id: 'profile', label: 'YOUR PROFILE', icon: User },
-    { id: 'calculator', label: 'Risk Calculator', icon: Calculator },
     { id: 'calendar', label: 'Economic Calendar', icon: CalendarClock },
     { id: 'journal', label: 'LIVE ANALYTICS', icon: BookOpen },
     { id: 'indicators', label: 'Indicators', icon: SlidersHorizontal },

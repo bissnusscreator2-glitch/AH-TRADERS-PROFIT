@@ -1,11 +1,9 @@
 import React, { useMemo, useState } from 'react';
 import {
   Activity,
-  BarChart3,
   Bell,
   BookOpen,
   Bot,
-  Calculator,
   CalendarClock,
   CandlestickChart,
   Cpu,
@@ -33,6 +31,7 @@ import type { SectionEvaluationResult } from '../types/admin';
 interface MobileBottomNavProps {
   activeTab: SidebarTabId;
   unreadNotifications: number;
+  unreadChatCount?: number;
   activeSignalsCount: number;
   isAdmin: boolean;
   sectionPolicies?: Record<string, SectionEvaluationResult>;
@@ -50,6 +49,7 @@ interface MoreItemDef {
 export default function MobileBottomNav({
   activeTab,
   unreadNotifications,
+  unreadChatCount = 0,
   activeSignalsCount,
   isAdmin,
   sectionPolicies,
@@ -68,15 +68,13 @@ export default function MobileBottomNav({
       { id: 'sentiment', label: 'Sentiment Analysis', group: 'Markets', icon: Gauge },
       { id: 'fusion', label: 'AH Fusion Engine', group: 'Markets', icon: Cpu },
       { id: 'signals', label: 'Trading Signals', group: 'Trading', icon: Activity, badge: activeSignalsCount || undefined },
-      { id: 'backtesting', label: 'Backtesting', group: 'Trading', icon: BarChart3 },
       { id: 'journal', label: 'LIVE ANALYTICS', group: 'Trading', icon: BookOpen },
-      { id: 'calculator', label: 'Risk Calculator', group: 'Trading', icon: Calculator },
       { id: 'calendar', label: 'Economic Calendar', group: 'Trading', icon: CalendarClock },
       { id: 'assistant', label: 'AI Assistant', group: 'AI & Tools', icon: Bot },
       { id: 'analysis', label: 'AI Analysis', group: 'AI & Tools', icon: Sparkles },
       { id: 'indicators', label: 'Indicators', group: 'AI & Tools', icon: SlidersHorizontal },
       { id: 'chartsettings', label: 'Chart Settings', group: 'AI & Tools', icon: Wrench },
-      { id: 'chat', label: 'Chat & Status', group: 'Community', icon: MessageSquare },
+      { id: 'chat', label: 'Chat & Status', group: 'Community', icon: MessageSquare, badge: unreadChatCount || undefined },
       { id: 'vipchat', label: 'VIP CHAT', group: 'Community', icon: Crown },
       { id: 'vip', label: 'Traders & Meetings', group: 'Community', icon: Sparkles },
       { id: 'profile', label: 'Your Profile', group: 'Account', icon: User },
@@ -84,7 +82,7 @@ export default function MobileBottomNav({
       { id: 'settings', label: 'Settings & Support', group: 'Account', icon: Settings },
       { id: 'dashboard', label: 'Account Overview', group: 'Account', icon: LayoutDashboard },
     ],
-    [activeSignalsCount, unreadNotifications]
+    [activeSignalsCount, unreadChatCount, unreadNotifications]
   );
 
   const visibleMoreItems = useMemo(() => {
@@ -249,13 +247,18 @@ export default function MobileBottomNav({
               className="relative min-h-[44px] h-full w-full flex items-center justify-center cursor-pointer active:scale-95 transition-transform"
             >
               <span
-                className={`w-9 h-9 rounded-xl flex items-center justify-center transition-colors ${
+                className={`relative w-9 h-9 rounded-xl flex items-center justify-center transition-colors ${
                   active
                     ? 'bg-[#D4AF37]/20 text-[#F5D76E]'
                     : 'text-[#8E8E8E] hover:text-[#F5F5F5]'
                 }`}
               >
                 <Icon className="w-[20px] h-[20px]" />
+                {id === 'chat' && unreadChatCount > 0 && !active && (
+                  <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-[16px] px-1 rounded-full bg-[#D4AF37] text-[#050505] font-mono text-[9px] font-extrabold leading-[16px] text-center">
+                    {unreadChatCount > 99 ? '99+' : unreadChatCount}
+                  </span>
+                )}
               </span>
               {active && (
                 <span className="absolute bottom-1 w-4 h-[2px] rounded-full bg-[#D4AF37]" />

@@ -1,5 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, Download, Mic, Pause, Play, RotateCcw } from 'lucide-react';
+import { AlertTriangle, Download, Loader2, Mic, Pause, Play, RotateCcw } from 'lucide-react';
+import { getAuthHeaders } from '../lib/api';
+import { loadRingtoneSettings, RINGTONE_SETTINGS_EVENT } from '../lib/ringtoneEngine';
 import { formatAudioDuration } from '../lib/voiceRecorder';
 
 interface VoiceMessagePlayerProps {
@@ -18,6 +20,8 @@ export default function VoiceMessagePlayer({
   compact = false,
 }: VoiceMessagePlayerProps) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const [resolvedSrc, setResolvedSrc] = useState<string>(() => (src.startsWith('/api/') ? '' : src));
+  const [loadingMedia, setLoadingMedia] = useState<boolean>(() => src.startsWith('/api/'));
   const [playing, setPlaying] = useState(false);
   const [ended, setEnded] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -25,8 +29,30 @@ export default function VoiceMessagePlayer({
     typeof durationSec === 'number' && Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 0
   );
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
 
+  // Sync preferred speaker output device & volume
   useEffect(() => {
+    const syncOutputDevice = () => {
+      const el = audioRef.current as (HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> }) | null;
+      if (!el) return;
+      const cfg = loadRingtoneSettings();
+      el.volume = Math.max(0.25, cfg.volume || 1);
+      if (cfg.preferredSpeakerDeviceId && typeof el.setSinkId === 'function') {
+        void el.setSinkId(cfg.preferredSpeakerDeviceId).catch(() => undefined);
+      }
+    };
+    syncOutputDevice();
+    window.addEventListener(RINGTONE_SETTINGS_EVENT, syncOutputDevice);
+    return () => window.removeEventListener(RINGTONE_SETTINGS_EVENT, syncOutputDevice);
+  }, []);
+
+  // Fetch protected /api/ media via Authorization Bearer header into a Blob URL so
+  // playback works cleanly in cross-origin iframes, mobile Safari & Android Chrome without cookie reliance.
+  useEffect(() => {
+    let active = true;
+    let objectUrlToRevoke: string | null = null;
+
     setPlaying(false);
     setEnded(false);
     setCurrentTime(0);
@@ -36,19 +62,79 @@ export default function VoiceMessagePlayer({
     } else {
       setResolvedDuration(0);
     }
-  }, [src, durationSec]);
+
+    if (!src) {
+      setResolvedSrc('');
+      setLoadingMedia(false);
+      return;
+    }
+
+    if (!src.startsWith('/api/')) {
+      setResolvedSrc(src);
+      setLoadingMedia(false);
+      return;
+    }
+
+    setLoadingMedia(true);
+    const controller = new AbortController();
+
+    fetch(src, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: getAuthHeaders(),
+      signal: controller.signal,
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          throw new Error(
+            res.status === 401 || res.status === 403
+              ? 'Voice message access expired (Dobara login ya refresh karein).'
+              : `Voice file load failed (${res.status}).`
+          );
+        }
+        const blob = await res.blob();
+        if (!blob || blob.size === 0) {
+          throw new Error('Voice audio file is empty (Voice file khali hai).');
+        }
+        if (!active) return;
+        const objUrl = URL.createObjectURL(blob);
+        objectUrlToRevoke = objUrl;
+        setResolvedSrc(objUrl);
+        setLoadingMedia(false);
+      })
+      .catch((err) => {
+        if (!active || (err instanceof DOMException && err.name === 'AbortError')) return;
+        setLoadingMedia(false);
+        setLoadError(
+          err instanceof Error
+            ? err.message
+            : 'Voice audio load nahi ho saka. Retry tap karein.'
+        );
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+      if (objectUrlToRevoke) {
+        URL.revokeObjectURL(objectUrlToRevoke);
+      }
+    };
+  }, [src, durationSec, reloadNonce]);
 
   const syncFiniteDuration = (el: HTMLAudioElement) => {
     const raw = el.duration;
     if (Number.isFinite(raw) && raw > 0 && raw < 86400) {
-      // Only overwrite stored server duration if stored duration is missing or significantly inaccurate
       setResolvedDuration((prev) => (prev <= 0 || Math.abs(raw - prev) > 0.75 ? raw : prev));
     }
   };
 
   const handleTogglePlay = async () => {
     const el = audioRef.current;
-    if (!el) return;
+    if (!el || loadingMedia) return;
+    if (!resolvedSrc) {
+      setReloadNonce((n) => n + 1);
+      return;
+    }
     setLoadError(null);
 
     if (playing) {
@@ -58,6 +144,9 @@ export default function VoiceMessagePlayer({
     }
 
     try {
+      const cfg = loadRingtoneSettings();
+      el.volume = Math.max(0.25, cfg.volume || 1);
+      el.muted = false;
       if (el.readyState === 0) {
         el.load();
       }
@@ -70,7 +159,12 @@ export default function VoiceMessagePlayer({
       setPlaying(true);
     } catch (err) {
       setPlaying(false);
-      setLoadError(err instanceof Error ? err.message : 'Unable to play voice message.');
+      const rawMsg = err instanceof Error ? err.message : '';
+      setLoadError(
+        rawMsg
+          ? `Audio play nahi ho saka (${rawMsg}). Speaker volume aur format check karein.`
+          : 'Audio play nahi ho saka. Tap again to play.'
+      );
     }
   };
 
@@ -89,22 +183,23 @@ export default function VoiceMessagePlayer({
 
   const handleRetry = () => {
     setLoadError(null);
-    const el = audioRef.current;
-    if (el) {
-      el.load();
+    if (src.startsWith('/api/')) {
+      setReloadNonce((n) => n + 1);
+    } else if (audioRef.current) {
+      audioRef.current.load();
     }
   };
 
   const safeMax = resolvedDuration > 0 ? resolvedDuration : 1;
   const safeVal = Math.min(safeMax, Math.max(0, currentTime));
-  const downloadHref = downloadName ? `${src}${src.includes('?') ? '&' : '?'}download=1` : '';
+  const downloadHref = resolvedSrc || (downloadName ? `${src}${src.includes('?') ? '&' : '?'}download=1` : '');
 
   return (
     <div className={`space-y-1 w-full min-w-0 ${compact ? 'sm:min-w-[180px]' : 'sm:min-w-[215px]'}`}>
       <audio
         ref={audioRef}
-        src={src}
-        preload="metadata"
+        src={resolvedSrc || undefined}
+        preload="auto"
         playsInline
         onLoadedMetadata={(e) => syncFiniteDuration(e.currentTarget)}
         onDurationChange={(e) => syncFiniteDuration(e.currentTarget)}
@@ -124,20 +219,24 @@ export default function VoiceMessagePlayer({
           setEnded(false);
         }}
         onError={() => {
+          if (!resolvedSrc) return;
           setPlaying(false);
-          setLoadError('Voice audio could not be loaded or decoded.');
+          setLoadError('Voice audio decode nahi ho saka. Retry tap karein ya file download karein.');
         }}
-        className="hidden"
+        style={{ position: 'fixed', width: 1, height: 1, opacity: 0.001, pointerEvents: 'none' }}
       />
 
       <div className="flex items-center gap-2">
         <button
           type="button"
           onClick={() => void handleTogglePlay()}
+          disabled={loadingMedia}
           title={playing ? 'Pause voice message' : ended ? 'Replay voice message' : 'Play voice message'}
-          className="h-8 w-8 rounded-full border border-[#D4AF37]/70 bg-[#1A1710] hover:bg-[#D4AF37] text-[#F5D76E] hover:text-[#050505] flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+          className="h-8 w-8 rounded-full border border-[#D4AF37]/70 bg-[#1A1710] hover:bg-[#D4AF37] text-[#F5D76E] hover:text-[#050505] flex items-center justify-center shrink-0 cursor-pointer transition-colors disabled:opacity-60"
         >
-          {playing ? (
+          {loadingMedia ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+          ) : playing ? (
             <Pause className="w-3.5 h-3.5 fill-current" />
           ) : ended ? (
             <RotateCcw className="w-3.5 h-3.5" />
@@ -167,7 +266,7 @@ export default function VoiceMessagePlayer({
             </span>
             <span className="flex items-center gap-1.5">
               {sizeLabel && <span>{sizeLabel}</span>}
-              {downloadName && (
+              {downloadName && downloadHref && (
                 <a
                   href={downloadHref}
                   download={downloadName}

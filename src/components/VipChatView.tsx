@@ -890,11 +890,17 @@ export default function VipChatView({
                                   src={authMediaUrl(att.privateUrl)}
                                   className="max-h-64 w-full rounded bg-black"
                                 />
-                                <div className="text-[10px] font-mono text-[#A6A6A6] flex items-center justify-between">
+                                <div className="text-[10px] font-mono text-[#A6A6A6] flex items-center justify-between gap-2">
                                   <span className="inline-flex items-center gap-1 truncate">
-                                    <Film className="w-3 h-3 text-[#D4AF37]" /> {att.originalName}
+                                    <Film className="w-3 h-3 text-[#D4AF37]" /> {att.originalName} ({fmtSize(att.sizeBytes)})
                                   </span>
-                                  <span>{fmtSize(att.sizeBytes)}</span>
+                                  <a
+                                    href={authMediaUrl(att.privateUrl, true)}
+                                    download={att.originalName}
+                                    className="text-[#F5D76E] hover:underline inline-flex items-center gap-1 shrink-0"
+                                  >
+                                    <Download className="w-3 h-3" /> Download
+                                  </a>
                                 </div>
                               </div>
                             )}

@@ -326,6 +326,123 @@ export function getMeetingIceConfig(traderId?: string): MeetingIceConfigResponse
   };
 }
 
+let cachedDynamicIce: {
+  expiresAtMs: number;
+  iceServers: Array<{ urls: string | string[]; username?: string; credential?: string }>;
+  transportModes: string[];
+} | null = null;
+
+export async function getDynamicMeetingIceConfig(traderId?: string): Promise<MeetingIceConfigResponse> {
+  const base = getMeetingIceConfig(traderId);
+  if (base.turnConfigured) {
+    return base;
+  }
+
+  const now = Date.now();
+  if (cachedDynamicIce && cachedDynamicIce.expiresAtMs > now + 60_000) {
+    const combined = [...base.iceServers, ...cachedDynamicIce.iceServers];
+    return {
+      iceServers: combined,
+      turnConfigured: cachedDynamicIce.iceServers.length > 0,
+      stunCount: base.stunCount,
+      relayCount: cachedDynamicIce.iceServers.length,
+      transportModes: cachedDynamicIce.transportModes,
+      ephemeralAuth: true,
+      expiresAt: new Date(cachedDynamicIce.expiresAtMs).toISOString(),
+    };
+  }
+
+  // Optional zero-config Cloudflare Calls TURN (server-side API key only, never exposed)
+  const cfKeyId = (process.env.CLOUDFLARE_TURN_KEY_ID || '').trim();
+  const cfToken = (process.env.CLOUDFLARE_TURN_API_TOKEN || '').trim();
+  if (cfKeyId && cfToken) {
+    try {
+      const ttl = Math.min(86400, Math.max(300, Number(process.env.TURN_TTL_SEC || 3600)));
+      const resp = await fetch(
+        `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(cfKeyId)}/credentials/generate-ice-servers`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${cfToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ ttl }),
+        }
+      );
+      if (resp.ok) {
+        const data = (await resp.json()) as {
+          iceServers?: Array<{ urls: string | string[]; username?: string; credential?: string }>;
+        };
+        const list = Array.isArray(data.iceServers)
+          ? data.iceServers.filter((s) => {
+              const u = Array.isArray(s.urls) ? s.urls.join(',') : String(s.urls || '');
+              return /turns?:/i.test(u);
+            })
+          : [];
+        if (list.length > 0) {
+          cachedDynamicIce = {
+            expiresAtMs: now + Math.min(ttl, 3600) * 1000,
+            iceServers: list,
+            transportModes: ['UDP', 'TCP', 'TLS'],
+          };
+          return {
+            iceServers: [...base.iceServers, ...list],
+            turnConfigured: true,
+            stunCount: base.stunCount,
+            relayCount: list.length,
+            transportModes: ['UDP', 'TCP', 'TLS'],
+            ephemeralAuth: true,
+            expiresAt: new Date(cachedDynamicIce.expiresAtMs).toISOString(),
+          };
+        }
+      }
+    } catch {
+      // Fall back cleanly to base STUN
+    }
+  }
+
+  // Optional zero-config Metered TURN free tier (server-side API key only, never exposed)
+  const meteredDomain = (process.env.METERED_APP_NAME || '').trim().replace(/[^a-zA-Z0-9.-]/g, '');
+  const meteredKey = (process.env.METERED_API_KEY || '').trim();
+  if (meteredDomain && meteredKey) {
+    try {
+      const host = meteredDomain.includes('.') ? meteredDomain : `${meteredDomain}.metered.live`;
+      const resp = await fetch(
+        `https://${host}/api/v1/turn/credentials?apiKey=${encodeURIComponent(meteredKey)}`
+      );
+      if (resp.ok) {
+        const raw = (await resp.json()) as Array<{ urls: string | string[]; username?: string; credential?: string }>;
+        const list = Array.isArray(raw)
+          ? raw.filter((s) => {
+              const u = Array.isArray(s.urls) ? s.urls.join(',') : String(s.urls || '');
+              return /turns?:/i.test(u);
+            })
+          : [];
+        if (list.length > 0) {
+          cachedDynamicIce = {
+            expiresAtMs: now + 1800 * 1000,
+            iceServers: list,
+            transportModes: ['UDP', 'TCP', 'TLS'],
+          };
+          return {
+            iceServers: [...base.iceServers, ...list],
+            turnConfigured: true,
+            stunCount: base.stunCount,
+            relayCount: list.length,
+            transportModes: ['UDP', 'TCP', 'TLS'],
+            ephemeralAuth: true,
+            expiresAt: new Date(cachedDynamicIce.expiresAtMs).toISOString(),
+          };
+        }
+      }
+    } catch {
+      // Fall back cleanly to base STUN
+    }
+  }
+
+  return base;
+}
+
 export function getMeetingSfuStatus(options?: { includeDiagnostics?: boolean }): MeetingSfuStatus {
   const includeDiagnostics = Boolean(options?.includeDiagnostics);
   const livekitUrl = process.env.LIVEKIT_URL?.trim();

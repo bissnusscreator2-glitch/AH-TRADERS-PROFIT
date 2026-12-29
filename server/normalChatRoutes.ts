@@ -150,10 +150,12 @@ function setScopedMediaCookie(req: AuthedRequest, res: Response) {
     `${CHAT_MEDIA_COOKIE}=${encodeURIComponent(scopedToken)}`,
     'Path=/api/chat/media',
     'HttpOnly',
-    'SameSite=Lax',
+    isSecure ? 'SameSite=None' : 'SameSite=Lax',
     'Max-Age=7200',
   ];
-  if (isSecure) parts.push('Secure');
+  if (isSecure) {
+    parts.push('Secure', 'Partitioned');
+  }
   res.setHeader('Set-Cookie', parts.join('; '));
 }
 

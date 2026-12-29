@@ -85,7 +85,6 @@ import MarketWatchView from './components/MarketWatchView';
 import MarketDataView from './components/MarketDataView';
 import ForexLiquidityHeatmapView from './components/ForexLiquidityHeatmapView';
 import SentimentAnalysisView from './components/SentimentAnalysisView';
-import BacktestingView from './components/BacktestingView';
 import AiAssistantView from './components/AiAssistantView';
 import AiAnalysisView from './components/AiAnalysisView';
 import SignalsView from './components/SignalsView';
@@ -93,7 +92,6 @@ import VipChatView from './components/VipChatView';
 import NormalChatView from './components/NormalChatView';
 import VipCommunityView from './components/VipCommunityView';
 import YourProfileView from './components/YourProfileView';
-import RiskCalculatorView from './components/RiskCalculatorView';
 import EconomicCalendarView from './components/EconomicCalendarView';
 import TradingJournalView from './components/TradingJournalView';
 import SmartSearchModal from './components/SmartSearchModal';
@@ -110,8 +108,16 @@ import { OfflineIndicator } from './components/PWAInstallButton';
 import { MeetingProvider, useMeeting } from './context/MeetingContext';
 import FloatingMeetingBar from './components/FloatingMeetingBar';
 import DirectCallOverlay from './components/DirectCallOverlay';
-import { hydratePushPreferencesFromServer } from './lib/pushNotifications';
-import { playMessageChime, type NotificationCategoryKey } from './lib/ringtoneEngine';
+import { enableBackgroundWebPush, hydratePushPreferencesFromServer } from './lib/pushNotifications';
+import {
+  AUDIO_UNLOCK_EVENT,
+  initGlobalAudioUnlock,
+  isAudioAutoplayBlocked,
+  playMessageChime,
+  shouldClaimNotificationEvent,
+  unlockRingtoneAudio,
+  type NotificationCategoryKey,
+} from './lib/ringtoneEngine';
 import {
   applyAppUpdateNow,
   dismissAppUpdateNotice,
@@ -179,7 +185,6 @@ const TAB_LABELS: Record<SidebarTabId, string> = {
   sentiment: 'Sentiment Analysis',
   fusion: 'AH Fusion 12-Engine Intelligence',
   charts: 'Live TradingView Charts',
-  backtesting: 'Strategy Backtesting',
   assistant: 'AI Strategy Assistant',
   analysis: 'AI Analysis Desk',
   signals: 'Trading Signals',
@@ -187,7 +192,6 @@ const TAB_LABELS: Record<SidebarTabId, string> = {
   vipchat: 'VIP CHAT',
   vip: 'TRADERS',
   profile: 'YOUR PROFILE',
-  calculator: 'Risk & Lot Calculator',
   calendar: 'Economic Calendar',
   journal: 'LIVE ANALYTICS',
   indicators: 'Indicators Configuration',
@@ -212,7 +216,7 @@ export default function App() {
     try {
       const params = new URLSearchParams(window.location.search);
       const rawTab = params.get('tab');
-      if (rawTab === 'paper') return 'dashboard';
+      if (rawTab === 'paper' || rawTab === 'backtesting' || rawTab === 'calculator') return 'dashboard';
       const tab = rawTab as SidebarTabId | null;
       if (tab && tab in TAB_LABELS) return tab;
     } catch {
@@ -228,7 +232,13 @@ export default function App() {
       return null;
     }
   });
-  const [sidebarExpanded, setSidebarExpanded] = useState(true);
+  const [sidebarExpanded, setSidebarExpanded] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('ah_sidebar_expanded_v1') === 'true';
+    } catch {
+      return false;
+    }
+  });
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
 
   const [selectedSymbol, setSelectedSymbol] = useState('XAUUSD');
@@ -364,9 +374,36 @@ export default function App() {
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(() => loadOfflineWorkspaceCache()?.lastSyncedAt || null);
   const [offlineSyncing, setOfflineSyncing] = useState(false);
   const [notifications, setNotifications] = useState<TerminalNotification[]>([]);
+  const [unreadChatCount, setUnreadChatCount] = useState(0);
+  const [audioBlocked, setAudioBlocked] = useState<boolean>(() => isAudioAutoplayBlocked());
+  const [soundBannerDismissed, setSoundBannerDismissed] = useState(false);
   const [notificationPermission, setNotificationPermission] = useState<NativeNotificationPermission>(() =>
     getNotificationPermission()
   );
+
+  const activeTabRef = useRef<SidebarTabId>(activeTab);
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('ah_sidebar_expanded_v1', sidebarExpanded ? 'true' : 'false');
+    } catch {
+      // ignore storage errors
+    }
+  }, [sidebarExpanded]);
+
+  useEffect(() => {
+    const cleanup = initGlobalAudioUnlock();
+    const syncUnlock = () => setAudioBlocked(isAudioAutoplayBlocked());
+    syncUnlock();
+    window.addEventListener(AUDIO_UNLOCK_EVENT, syncUnlock);
+    return () => {
+      cleanup();
+      window.removeEventListener(AUDIO_UNLOCK_EVENT, syncUnlock);
+    };
+  }, []);
 
   const wsRef = useRef<WebSocket | null>(null);
   const meetingWsQueueRef = useRef<Array<{ type: string; payload?: unknown }>>([]);
@@ -1016,6 +1053,15 @@ export default function App() {
   useEffect(() => {
     if (!session || needsAppAccessUnlock) return;
     void hydratePushPreferencesFromServer();
+    // Seed initial unread chat badge without waiting for user to open AH Chat
+    void apiFetch<{ conversations?: Array<{ unreadCount?: number }> }>('/api/chat/bootstrap')
+      .then((data) => {
+        const total = Array.isArray(data?.conversations)
+          ? data.conversations.reduce((sum, c) => sum + Number(c?.unreadCount || 0), 0)
+          : 0;
+        setUnreadChatCount(total);
+      })
+      .catch(() => undefined);
 
     let disposed = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1120,6 +1166,50 @@ export default function App() {
           }
           if (typeof msg.type === 'string' && msg.type.startsWith('call:')) {
             window.dispatchEvent(new CustomEvent('ah-direct-call-ws', { detail: { type: msg.type, payload } }));
+            return;
+          }
+          if (
+            typeof msg.type === 'string' &&
+            (msg.type.startsWith('chat:') || msg.type.startsWith('status:') || msg.type === 'presence:update')
+          ) {
+            window.dispatchEvent(new CustomEvent('ah-normal-chat-ws', { detail: { type: msg.type, payload } }));
+            if (msg.type === 'chat:message' && payload?.message) {
+              const cm = payload.message as {
+                id?: string;
+                senderId?: string;
+                senderDisplayName?: string;
+                content?: string;
+                attachments?: Array<{ kind?: string }>;
+              };
+              if (cm.id && cm.senderId && cm.senderId !== session.sub && markWsEventFresh(`chatmsg-${cm.id}`)) {
+                const claimed = shouldClaimNotificationEvent(`chatmsg-${cm.id}`);
+                const viewingChat = activeTabRef.current === 'chat' && !document.hidden;
+                if (!viewingChat) {
+                  setUnreadChatCount((c) => c + 1);
+                }
+                if (claimed) {
+                  const preview =
+                    (cm.content || '').trim().slice(0, 90) ||
+                    (cm.attachments?.[0]?.kind === 'VOICE'
+                      ? 'Sent a voice message'
+                      : cm.attachments?.[0]?.kind === 'IMAGE'
+                      ? 'Sent a photo'
+                      : cm.attachments?.[0]?.kind === 'VIDEO'
+                      ? 'Sent a video'
+                      : 'New message received');
+                  if (!viewingChat) {
+                    pushNotification(
+                      `${cm.senderDisplayName || 'AH Chat'}`,
+                      preview,
+                      'info',
+                      `chatmsg-${cm.id}`
+                    );
+                  } else {
+                    playMessageChime(undefined, 'messages', `chatmsg-chime-${cm.id}`);
+                  }
+                }
+              }
+            }
             return;
           }
           switch (msg.type) {
@@ -1246,7 +1336,27 @@ export default function App() {
             }
             case 'vip:message': {
               const m = payload as VipMessage;
-              if (m) setVipMessages((prev) => [...prev.filter((x) => x.id !== m.id), m]);
+              if (m) {
+                setVipMessages((prev) => [...prev.filter((x) => x.id !== m.id), m]);
+                if (
+                  m.senderId &&
+                  m.senderId !== session.sub &&
+                  markWsEventFresh(`vipmsg-${m.id}`) &&
+                  shouldClaimNotificationEvent(`vipmsg-${m.id}`)
+                ) {
+                  const viewingVip = activeTabRef.current === 'vipchat' && !document.hidden;
+                  if (!viewingVip) {
+                    pushNotification(
+                      `VIP Chat · ${m.senderName || 'Trader'}`,
+                      (m.text || '').trim().slice(0, 90) || 'New VIP message',
+                      'info',
+                      `vipmsg-${m.id}`
+                    );
+                  } else {
+                    playMessageChime(undefined, 'messages', `vipmsg-chime-${m.id}`);
+                  }
+                }
+              }
               break;
             }
             case 'vip:updated':
@@ -1710,11 +1820,15 @@ export default function App() {
   );
 
   const handleEnableNativeNotifications = useCallback(async () => {
+    await unlockRingtoneAudio();
+    setAudioBlocked(isAudioAutoplayBlocked());
     const perm = await requestNativeNotificationPermission();
     setNotificationPermission(perm);
     if (perm === 'granted') {
       setChartSettings((prev) => ({ ...prev, nativeNotifications: true }));
-      pushNotification('AH Alerts Enabled', 'Mobile & desktop trade notifications are now active.', 'success');
+      void enableBackgroundWebPush().catch(() => undefined);
+      playMessageChime(undefined, 'messages');
+      pushNotification('AH Alerts Enabled', 'Browser sound, chat alerts & notifications are now active.', 'success');
     }
   }, [pushNotification]);
 
@@ -2274,16 +2388,6 @@ export default function App() {
         );
       }
 
-      case 'backtesting':
-        return (
-          <BacktestingView
-            instruments={instruments}
-            defaultSymbol={selectedSymbol}
-            defaultTimeframe={selectedTimeframe}
-            customStrategy={customStrategy}
-          />
-        );
-
       case 'assistant':
         return (
           <AiAssistantView
@@ -2357,6 +2461,8 @@ export default function App() {
           <NormalChatView
             isAdmin={isAdmin}
             currentTraderId={session.sub}
+            sendWsMessage={sendMeetingWsMessage}
+            onUnreadCountChange={setUnreadChatCount}
             onExitChat={() => handleSelectTab('dashboard')}
             onStartDirectCall={(peer, mode) =>
               window.dispatchEvent(new CustomEvent('ah:start-direct-call', { detail: { peer, mode } }))
@@ -2416,9 +2522,6 @@ export default function App() {
             onOpenTraders={() => handleSelectTab('vip')}
           />
         );
-
-      case 'calculator':
-        return <RiskCalculatorView instruments={instruments} quotes={quotes} journal={journal} />;
 
       case 'calendar':
         return <EconomicCalendarView clockFormat12h={chartSettings.clockFormat12h} />;
@@ -2578,6 +2681,7 @@ export default function App() {
           expanded={sidebarExpanded}
           mobileOpen={mobileSidebarOpen}
           unreadNotifications={unreadNotifications}
+          unreadChatCount={unreadChatCount}
           activeSignalsCount={activeSignalsCount}
           isAdmin={isAdmin}
           sectionPolicies={runtimePolicy?.sections}
@@ -2631,6 +2735,34 @@ export default function App() {
               </div>
             </div>
           )}
+          {!soundBannerDismissed && (audioBlocked || notificationPermission === 'default') && (
+            <div className="bg-[#171308] border-b border-[#D4AF37]/50 px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0 z-30">
+              <span className="text-[#F5D76E]">
+                {notificationPermission === 'default'
+                  ? 'Enable sound & browser notifications for live chats, calls and trade alerts.'
+                  : 'Browser audio is paused — tap once to enable chat chimes & call ringtones.'}
+              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    void handleEnableNativeNotifications();
+                    setSoundBannerDismissed(true);
+                  }}
+                  className="px-2.5 py-1 rounded bg-[#D4AF37] hover:bg-[#F5D76E] text-[#050505] font-bold cursor-pointer"
+                >
+                  Enable Sound &amp; Alerts
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSoundBannerDismissed(true)}
+                  className="px-2 py-1 rounded border border-[#302719] text-[#A6A6A6] hover:text-[#F5F5F5] cursor-pointer"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
           <PersistentMeetingBanner
             onOpenMeeting={() => {
               setVipSubTab('meeting');
@@ -2643,6 +2775,7 @@ export default function App() {
         <MobileBottomNav
           activeTab={activeTab}
           unreadNotifications={unreadNotifications}
+          unreadChatCount={unreadChatCount}
           activeSignalsCount={activeSignalsCount}
           isAdmin={isAdmin}
           sectionPolicies={runtimePolicy?.sections}

@@ -40,8 +40,9 @@ import {
   Video,
   X,
 } from 'lucide-react';
-import { apiFetch, getSessionToken } from '../lib/api';
+import { apiFetch, getAuthHeaders } from '../lib/api';
 import { APP_THEME_CHANGE_EVENT, loadAppThemeMode, type AppThemeMode } from '../lib/appTheme';
+import { playMessageChime } from '../lib/ringtoneEngine';
 import {
   extensionForAudioMime,
   finalizeRecordedVoiceBlob,
@@ -216,6 +217,8 @@ interface StatusFeedPayload {
 interface NormalChatViewProps {
   isAdmin: boolean;
   currentTraderId: string;
+  sendWsMessage?: (msg: { type: string; payload?: unknown }) => boolean;
+  onUnreadCountChange?: (count: number) => void;
   onExitChat?: () => void;
   onStartDirectCall?: (
     peer: { traderId: string; displayName: string; ahUid: string; avatarUrl?: string },
@@ -286,6 +289,8 @@ function roleForMember(conv: NormalChatConversation, traderId: string): GroupRol
 export default function NormalChatView({
   isAdmin,
   currentTraderId,
+  sendWsMessage,
+  onUnreadCountChange,
   onExitChat,
   onStartDirectCall,
 }: NormalChatViewProps) {
@@ -357,7 +362,9 @@ export default function NormalChatView({
   const [confirmDeleteGroup, setConfirmDeleteGroup] = useState(false);
   const groupAvatarInputRef = useRef<HTMLInputElement | null>(null);
 
-  const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+  const [lightboxMedia, setLightboxMedia] = useState<{ url: string; name: string } | null>(null);
+  const [downloadingMediaId, setDownloadingMediaId] = useState<string | null>(null);
+  const [uploadingVoice, setUploadingVoice] = useState(false);
   const [statusModalList, setStatusModalList] = useState<ClientUserStatus[] | null>(null);
 
   // Voice recording state
@@ -372,13 +379,53 @@ export default function NormalChatView({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const composerInputRef = useRef<HTMLInputElement | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
-  const wsRef = useRef<WebSocket | null>(null);
   const typingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeConvIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     activeConvIdRef.current = activeConvId;
   }, [activeConvId]);
+
+  useEffect(() => {
+    if (!bootstrap || !onUnreadCountChange) return;
+    const total = bootstrap.conversations.reduce((sum, c) => sum + Number(c.unreadCount || 0), 0);
+    onUnreadCountChange(total);
+  }, [bootstrap, onUnreadCountChange]);
+
+  const handleDownloadMedia = useCallback(async (url: string, fileName: string, id?: string) => {
+    if (!url) return;
+    if (id) setDownloadingMediaId(id);
+    setErrorMsg('');
+    try {
+      const targetUrl = url.includes('download=') ? url : `${url}${url.includes('?') ? '&' : '?'}download=1`;
+      const resp = await fetch(targetUrl, {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: getAuthHeaders(),
+      });
+      if (!resp.ok) {
+        throw new Error(`Download failed (${resp.status}). Dobara try karein.`);
+      }
+      const blob = await resp.blob();
+      if (!blob || blob.size === 0) {
+        throw new Error('File khali hai ya load nahi hui.');
+      }
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = objUrl;
+      a.download = fileName || 'ah-chat-media';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(objUrl), 1500);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Download nahi ho saka. Dobara try karein.'
+      );
+    } finally {
+      if (id) setDownloadingMediaId(null);
+    }
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setNoticeMsg(msg);
@@ -459,171 +506,149 @@ export default function NormalChatView({
     return () => window.removeEventListener('ah:ws-reconnected', onGlobalReconnect);
   }, [loadBootstrap, loadConversationMessages, loadStatusFeed]);
 
-  // Real-time WebSocket subscription for AH Chat
+  // Unified real-time WebSocket event subscription (reuses global App.tsx socket — zero duplicate connections)
   useEffect(() => {
-    let closed = false;
-    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-    let attempt = 0;
+    const handleChatEvent = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ type?: string; payload?: Record<string, unknown> }>).detail;
+      if (!detail?.type) return;
+      const parsed = detail;
 
-    const connect = () => {
-      if (closed) return;
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const token = getSessionToken();
-      if (!token) return;
-      const ws = new WebSocket(`${proto}//${window.location.host}/ws?token=${encodeURIComponent(token)}`);
-      wsRef.current = ws;
-
-      ws.onopen = () => {
-        attempt = 0;
-      };
-
-      ws.onmessage = (evt) => {
-        try {
-          const parsed = JSON.parse(String(evt.data || '{}')) as { type?: string; payload?: Record<string, unknown> };
-          if (parsed.type === 'presence:update' && parsed.payload) {
-            const snap = parsed.payload as unknown as PresenceSnapshot;
-            setBootstrap((prev) => {
-              if (!prev) return prev;
-              const patchUser = (u: PublicUserSummary) =>
-                u.traderId === snap.traderId ? { ...u, presence: snap } : u;
-              return {
+      if (parsed.type === 'presence:update' && parsed.payload) {
+        const snap = parsed.payload as unknown as PresenceSnapshot;
+        setBootstrap((prev) => {
+          if (!prev) return prev;
+          const patchUser = (u: PublicUserSummary) =>
+            u.traderId === snap.traderId ? { ...u, presence: snap } : u;
+          return {
+            ...prev,
+            users: prev.users.map(patchUser),
+            conversations: prev.conversations.map((c) => ({
+              ...c,
+              peer: c.peer ? patchUser(c.peer) : null,
+              members: c.members.map(patchUser),
+            })),
+          };
+        });
+        setActiveConv((prev) =>
+          prev
+            ? {
                 ...prev,
-                users: prev.users.map(patchUser),
-                conversations: prev.conversations.map((c) => ({
-                  ...c,
-                  peer: c.peer ? patchUser(c.peer) : null,
-                  members: c.members.map(patchUser),
-                })),
-              };
-            });
-            setActiveConv((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    peer: prev.peer && prev.peer.traderId === snap.traderId ? { ...prev.peer, presence: snap } : prev.peer,
-                    members: prev.members.map((m) => (m.traderId === snap.traderId ? { ...m, presence: snap } : m)),
-                  }
-                : prev
-            );
-          } else if (parsed.type === 'chat:message' && parsed.payload) {
-            const convId = String(parsed.payload.conversationId || '');
-            const msg = parsed.payload.message as NormalChatMessage;
-            if (convId && msg) {
-              if (activeConvIdRef.current === convId) {
-                setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]));
-                if (msg.senderId !== currentTraderId) {
-                  void apiFetch(`/api/chat/conversations/${encodeURIComponent(convId)}/read`, { method: 'POST' }).catch(() => {});
-                }
+                peer: prev.peer && prev.peer.traderId === snap.traderId ? { ...prev.peer, presence: snap } : prev.peer,
+                members: prev.members.map((m) => (m.traderId === snap.traderId ? { ...m, presence: snap } : m)),
               }
-              void loadBootstrap();
+            : prev
+        );
+      } else if (parsed.type === 'chat:message' && parsed.payload) {
+        const convId = String(parsed.payload.conversationId || '');
+        const msg = parsed.payload.message as NormalChatMessage;
+        if (convId && msg) {
+          if (activeConvIdRef.current === convId) {
+            setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]));
+            if (msg.senderId !== currentTraderId) {
+              playMessageChime(undefined, 'messages', `chatmsg-chime-${msg.id}`);
+              void apiFetch(`/api/chat/conversations/${encodeURIComponent(convId)}/read`, { method: 'POST' }).catch(() => {});
             }
-          } else if (
-            (parsed.type === 'chat:message_updated' ||
-              parsed.type === 'chat:message_edited' ||
-              parsed.type === 'chat:message_deleted' ||
-              parsed.type === 'chat:message_reacted') &&
-            parsed.payload
-          ) {
-            const convId = String(parsed.payload.conversationId || '');
-            const msg = parsed.payload.message as NormalChatMessage;
-            if (activeConvIdRef.current === convId && msg) {
-              setMessages((prev) => prev.map((m) => (m.id === msg.id ? msg : m)));
-            }
-            if (parsed.type === 'chat:message_deleted') {
-              void loadBootstrap();
-            }
-          } else if (parsed.type === 'chat:group_deleted' && parsed.payload) {
-            const deletedId = String(parsed.payload.conversationId || '');
-            if (activeConvIdRef.current === deletedId) {
-              setActiveConvId(null);
-              setActiveConv(null);
-              setMessages([]);
-              setShowGroupSettings(false);
-            }
-            void loadBootstrap();
-          } else if (parsed.type === 'chat:receipt' && parsed.payload) {
-            const convId = String(parsed.payload.conversationId || '');
-            const readerId = String(parsed.payload.readerId || '');
-            const ids = Array.isArray(parsed.payload.messageIds) ? (parsed.payload.messageIds as string[]) : [];
-            if (activeConvIdRef.current === convId && readerId && ids.length > 0) {
-              const idSet = new Set(ids);
-              setMessages((prev) =>
-                prev.map((m) =>
-                  idSet.has(m.id)
-                    ? {
-                        ...m,
-                        deliveredTo: m.deliveredTo.includes(readerId) ? m.deliveredTo : [...m.deliveredTo, readerId],
-                        readBy: m.readBy.includes(readerId) ? m.readBy : [...m.readBy, readerId],
-                      }
-                    : m
-                )
-              );
-            }
-          } else if (parsed.type === 'chat:typing' && parsed.payload) {
-            const convId = String(parsed.payload.conversationId || '');
-            const displayName = String(parsed.payload.displayName || 'Someone');
-            const typing = Boolean(parsed.payload.typing);
-            setTypingByConv((prev) => {
-              const next = { ...prev };
-              if (typing) next[convId] = `${displayName} is typing…`;
-              else delete next[convId];
-              return next;
-            });
-          } else if (
-            parsed.type === 'chat:conversation_updated' ||
-            parsed.type === 'chat:group_updated' ||
-            parsed.type === 'chat:group_member_updated' ||
-            parsed.type === 'chat:group_pinned' ||
-            parsed.type === 'chat:config_updated' ||
-            parsed.type === 'chat:restriction_updated'
-          ) {
-            void loadBootstrap();
-            const targetId = String(parsed.payload?.conversationId || '');
-            if (targetId && activeConvIdRef.current === targetId) {
-              void loadConversationMessages(targetId);
-            }
-          } else if (parsed.type === 'status:changed' || parsed.type === 'status:viewed') {
-            void loadStatusFeed();
-            void loadBootstrap();
+          } else if (msg.senderId !== currentTraderId) {
+            playMessageChime(undefined, 'messages', `chatmsg-chime-${msg.id}`);
           }
-        } catch {
-          // ignore
+          void loadBootstrap();
         }
-      };
-
-      ws.onclose = () => {
-        if (!closed) {
-          const delays = [1500, 3000, 6000, 12000, 20000];
-          const delay = delays[Math.min(attempt, delays.length - 1)];
-          attempt += 1;
-          reconnectTimer = setTimeout(connect, delay);
+      } else if (
+        (parsed.type === 'chat:message_updated' ||
+          parsed.type === 'chat:message_edited' ||
+          parsed.type === 'chat:message_deleted' ||
+          parsed.type === 'chat:message_reacted') &&
+        parsed.payload
+      ) {
+        const convId = String(parsed.payload.conversationId || '');
+        const msg = parsed.payload.message as NormalChatMessage;
+        if (activeConvIdRef.current === convId && msg) {
+          setMessages((prev) => prev.map((m) => (m.id === msg.id ? msg : m)));
         }
-      };
+        if (parsed.type === 'chat:message_deleted') {
+          void loadBootstrap();
+        }
+      } else if (parsed.type === 'chat:group_deleted' && parsed.payload) {
+        const deletedId = String(parsed.payload.conversationId || '');
+        if (activeConvIdRef.current === deletedId) {
+          setActiveConvId(null);
+          setActiveConv(null);
+          setMessages([]);
+          setShowGroupSettings(false);
+        }
+        void loadBootstrap();
+      } else if (parsed.type === 'chat:receipt' && parsed.payload) {
+        const convId = String(parsed.payload.conversationId || '');
+        const readerId = String(parsed.payload.readerId || '');
+        const ids = Array.isArray(parsed.payload.messageIds) ? (parsed.payload.messageIds as string[]) : [];
+        if (activeConvIdRef.current === convId && readerId && ids.length > 0) {
+          const idSet = new Set(ids);
+          setMessages((prev) =>
+            prev.map((m) =>
+              idSet.has(m.id)
+                ? {
+                    ...m,
+                    deliveredTo: m.deliveredTo.includes(readerId) ? m.deliveredTo : [...m.deliveredTo, readerId],
+                    readBy: m.readBy.includes(readerId) ? m.readBy : [...m.readBy, readerId],
+                  }
+                : m
+            )
+          );
+        }
+      } else if (parsed.type === 'chat:typing' && parsed.payload) {
+        const convId = String(parsed.payload.conversationId || '');
+        const displayName = String(parsed.payload.displayName || 'Someone');
+        const typing = Boolean(parsed.payload.typing);
+        setTypingByConv((prev) => {
+          const next = { ...prev };
+          if (typing) next[convId] = `${displayName} is typing…`;
+          else delete next[convId];
+          return next;
+        });
+      } else if (
+        parsed.type === 'chat:conversation_updated' ||
+        parsed.type === 'chat:group_updated' ||
+        parsed.type === 'chat:group_member_updated' ||
+        parsed.type === 'chat:group_pinned' ||
+        parsed.type === 'chat:config_updated' ||
+        parsed.type === 'chat:restriction_updated'
+      ) {
+        void loadBootstrap();
+        const targetId = String(parsed.payload?.conversationId || '');
+        if (targetId && activeConvIdRef.current === targetId) {
+          void loadConversationMessages(targetId);
+        }
+      } else if (parsed.type === 'status:changed' || parsed.type === 'status:viewed') {
+        void loadStatusFeed();
+        void loadBootstrap();
+      }
     };
 
-    connect();
-
     const handleVisibility = () => {
-      if (wsRef.current?.readyState === WebSocket.OPEN) {
-        wsRef.current.send(JSON.stringify({ type: document.hidden ? 'presence:away' : 'presence:active' }));
+      sendWsMessage?.({ type: document.hidden ? 'presence:away' : 'presence:active' });
+      if (!document.hidden) {
+        void loadBootstrap();
+        if (activeConvIdRef.current) {
+          void loadConversationMessages(activeConvIdRef.current);
+        }
       }
     };
     const handleActivity = () => {
-      if (!document.hidden && wsRef.current?.readyState === WebSocket.OPEN) {
-        wsRef.current.send(JSON.stringify({ type: 'presence:active' }));
+      if (!document.hidden) {
+        sendWsMessage?.({ type: 'presence:active' });
       }
     };
+
+    window.addEventListener('ah-normal-chat-ws', handleChatEvent);
     document.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener('focus', handleActivity);
 
     return () => {
-      closed = true;
-      if (reconnectTimer) clearTimeout(reconnectTimer);
+      window.removeEventListener('ah-normal-chat-ws', handleChatEvent);
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('focus', handleActivity);
-      wsRef.current?.close();
     };
-  }, [currentTraderId, loadBootstrap, loadConversationMessages, loadStatusFeed]);
+  }, [currentTraderId, loadBootstrap, loadConversationMessages, loadStatusFeed, sendWsMessage]);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -639,8 +664,8 @@ export default function NormalChatView({
   }, [activeConv, showGroupSettings]);
 
   const sendTypingSignal = (typing: boolean) => {
-    if (!activeConvId || wsRef.current?.readyState !== WebSocket.OPEN) return;
-    wsRef.current.send(JSON.stringify({ type: 'chat:typing', payload: { conversationId: activeConvId, typing } }));
+    if (!activeConvId) return;
+    sendWsMessage?.({ type: 'chat:typing', payload: { conversationId: activeConvId, typing } });
   };
 
   const handleOpenConversation = (convId: string) => {
@@ -764,8 +789,9 @@ export default function NormalChatView({
     }
   };
 
-  const uploadAttachmentFile = async (file: File, durationSec?: number) => {
+  const uploadAttachmentFile = async (file: File, durationSec?: number, isVoice = false) => {
     setUploading(true);
+    if (isVoice) setUploadingVoice(true);
     setErrorMsg('');
     try {
       const dataBase64 = await fileToBase64(file);
@@ -775,23 +801,31 @@ export default function NormalChatView({
         body: JSON.stringify({
           fileName: file.name,
           mimeType: file.type,
-          kindHint: isVideo ? 'VIDEO' : undefined,
+          kindHint: isVoice ? 'VOICE' : isVideo ? 'VIDEO' : undefined,
           dataBase64,
           durationSec,
         }),
       });
       setPendingAttachments((prev) => [...prev, res.attachment]);
+      if (isVoice) showToast('Voice note ready — tap Send!');
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Upload failed.');
+      setErrorMsg(
+        err instanceof Error
+          ? `${err.message}${isVoice ? ' (Voice upload fail ho gaya — dobara try karein.)' : ''}`
+          : isVoice
+          ? 'Voice upload fail ho gaya. Internet check karke dobara try karein.'
+          : 'Upload failed.'
+      );
     } finally {
       setUploading(false);
+      if (isVoice) setUploadingVoice(false);
     }
   };
 
   const startVoiceRecord = async () => {
     setErrorMsg('');
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
-      setErrorMsg('Voice recording is not supported in this browser.');
+      setErrorMsg('Voice recording is browser mein supported nahi hai (Chrome ya Safari use karein).');
       return;
     }
     try {
@@ -814,15 +848,19 @@ export default function NormalChatView({
         void finalizeRecordedVoiceBlob(capChunks, capMime, elapsed)
           .then((res) => {
             if (!res.sizeBytes || res.sizeBytes <= 0) {
-              setErrorMsg('Captured empty audio. Check microphone permissions and try again.');
+              setErrorMsg('Khali audio record hui hai. Microphone check karke dobara record karein.');
               return;
             }
             const ext = res.extension || extensionForAudioMime(res.mimeType);
             const f = new File([res.blob], `voice-${Date.now()}.${ext}`, { type: res.mimeType });
-            void uploadAttachmentFile(f, Math.max(1, Math.round(res.durationSec)));
+            void uploadAttachmentFile(f, Math.max(1, Math.round(res.durationSec)), true);
           })
           .catch((err) => {
-            setErrorMsg(err instanceof Error ? err.message : 'Voice note capture failed.');
+            setErrorMsg(
+              err instanceof Error
+                ? `Voice note error: ${err.message}`
+                : 'Voice note record nahi ho saka. Dobara try karein.'
+            );
           });
       };
       recorder.start(250);
@@ -833,7 +871,14 @@ export default function NormalChatView({
         setRecordSec(Math.floor((performance.now() - startMsRef.current) / 1000));
       }, 250);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Microphone permission denied.');
+      const name = err instanceof Error ? err.name : '';
+      if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+        setErrorMsg('Microphone permission denied. Browser settings se Microphone Allow karein.');
+      } else if (name === 'NotFoundError') {
+        setErrorMsg('Koi microphone device nahi mila. Headset ya mic connect karein.');
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : 'Microphone access nahi mila.');
+      }
     }
   };
 
@@ -1895,42 +1940,69 @@ export default function NormalChatView({
 
                         {!m.deletedAt &&
                           m.attachments?.map((att) => (
-                            <div key={att.id} className="pt-1">
+                            <div key={att.id} className="pt-1 space-y-1">
                               {att.kind === 'IMAGE' && (
-                                <img
-                                  src={att.privateUrl}
-                                  alt={att.originalName}
-                                  onClick={() => setLightboxUrl(att.privateUrl)}
-                                  className="max-h-64 rounded-lg cursor-zoom-in object-contain"
-                                />
+                                <div className="relative group inline-block max-w-full">
+                                  <img
+                                    src={att.privateUrl}
+                                    alt={att.originalName}
+                                    onClick={() => setLightboxMedia({ url: att.privateUrl, name: att.originalName || 'photo.jpg' })}
+                                    className="max-h-64 rounded-lg cursor-zoom-in object-contain"
+                                  />
+                                  <button
+                                    type="button"
+                                    disabled={downloadingMediaId === att.id}
+                                    onClick={() => void handleDownloadMedia(att.privateUrl, att.originalName || 'photo.jpg', att.id)}
+                                    title="Download photo"
+                                    className="absolute bottom-2 right-2 px-2 py-1 rounded-md bg-black/75 hover:bg-[#D4AF37] text-[#F5D76E] hover:text-[#050505] border border-[#D4AF37]/60 text-[10px] font-mono font-bold inline-flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-60"
+                                  >
+                                    <Download className="w-3 h-3" />
+                                    <span>{downloadingMediaId === att.id ? 'Saving...' : 'Download'}</span>
+                                  </button>
+                                </div>
                               )}
                               {att.kind === 'VIDEO' && (
-                                <video
-                                  src={att.privateUrl}
-                                  controls
-                                  playsInline
-                                  preload="metadata"
-                                  className="max-h-64 max-w-full rounded-lg bg-black"
-                                />
+                                <div className="space-y-1 max-w-full">
+                                  <video
+                                    src={att.privateUrl}
+                                    controls
+                                    playsInline
+                                    preload="metadata"
+                                    className="max-h-64 max-w-full rounded-lg bg-black"
+                                  />
+                                  <div className="flex items-center justify-between gap-2 text-[10px] font-mono">
+                                    <span className="text-[#A6A6A6] truncate max-w-[180px]">{att.originalName}</span>
+                                    <button
+                                      type="button"
+                                      disabled={downloadingMediaId === att.id}
+                                      onClick={() => void handleDownloadMedia(att.privateUrl, att.originalName || 'video.mp4', att.id)}
+                                      className="px-2 py-0.5 rounded border border-[#D4AF37]/60 bg-black/50 hover:bg-[#D4AF37] text-[#F5D76E] hover:text-[#050505] font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-60"
+                                    >
+                                      <Download className="w-3 h-3" />
+                                      <span>{downloadingMediaId === att.id ? 'Saving...' : 'Download Video'}</span>
+                                    </button>
+                                  </div>
+                                </div>
                               )}
                               {att.kind === 'VOICE' && (
                                 <VoiceMessagePlayer
                                   src={att.privateUrl}
                                   durationSec={att.durationSec}
                                   sizeLabel={fmtSize(att.sizeBytes)}
+                                  downloadName={att.originalName}
                                   compact
                                 />
                               )}
                               {att.kind === 'FILE' && (
-                                <a
-                                  href={`${att.privateUrl}?download=1`}
-                                  download={att.originalName}
-                                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded border border-[#D4AF37]/40 bg-black/40 text-[11px] font-mono text-[#F5D76E]"
+                                <button
+                                  type="button"
+                                  onClick={() => void handleDownloadMedia(att.privateUrl, att.originalName || 'file', att.id)}
+                                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded border border-[#D4AF37]/40 bg-black/40 hover:border-[#D4AF37] text-[11px] font-mono text-[#F5D76E] cursor-pointer"
                                 >
                                   <FileText className="w-3.5 h-3.5" />
                                   <span className="truncate max-w-[160px]">{att.originalName}</span>
                                   <Download className="w-3 h-3" />
-                                </a>
+                                </button>
                               )}
                             </div>
                           ))}
@@ -2113,8 +2185,11 @@ export default function NormalChatView({
             )}
 
             {/* Pending Attachments / Reply Preview */}
-            {(replyTo || pendingAttachments.length > 0) && (
+            {(replyTo || pendingAttachments.length > 0 || uploadingVoice) && (
               <div className="px-3 py-1.5 border-t border-[#302719] bg-[#0B0B0B] text-[11px] font-mono space-y-1 shrink-0">
+                {uploadingVoice && (
+                  <div className="text-[#F5D76E] animate-pulse">Uploading voice note...</div>
+                )}
                 {replyTo && (
                   <div className="flex items-center justify-between text-[#F5D76E]">
                     <span className="truncate">↩ {replyTo.senderDisplayName}: {replyTo.content.slice(0, 60)}</span>
@@ -3011,9 +3086,35 @@ export default function NormalChatView({
       )}
 
       {/* Lightbox */}
-      {lightboxUrl && (
-        <div className="fixed inset-0 z-[125] bg-black/90 flex items-center justify-center p-4" onClick={() => setLightboxUrl(null)}>
-          <img src={lightboxUrl} alt="Attachment preview" className="max-h-[90vh] max-w-[92vw] rounded object-contain" />
+      {lightboxMedia && (
+        <div
+          className="fixed inset-0 z-[125] bg-black/92 flex flex-col items-center justify-center p-4 gap-3"
+          onClick={() => setLightboxMedia(null)}
+        >
+          <div className="flex items-center gap-2 self-end" onClick={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              onClick={() => void handleDownloadMedia(lightboxMedia.url, lightboxMedia.name)}
+              className="px-3 py-1.5 rounded-lg bg-[#D4AF37] hover:bg-[#F5D76E] text-[#050505] text-xs font-mono font-bold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Download Photo</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setLightboxMedia(null)}
+              className="p-1.5 rounded-lg border border-[#302719] bg-[#0D0D0D] text-[#F5F5F5] cursor-pointer"
+              aria-label="Close preview"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <img
+            src={lightboxMedia.url}
+            alt={lightboxMedia.name}
+            onClick={(e) => e.stopPropagation()}
+            className="max-h-[82vh] max-w-[92vw] rounded object-contain"
+          />
         </div>
       )}
 

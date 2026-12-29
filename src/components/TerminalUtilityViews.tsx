@@ -10,7 +10,7 @@ import {
   ExternalLink,
   Keyboard,
   LogOut,
-  Moon,
+  Mic,
   Phone,
   Play,
   RotateCcw,
@@ -21,7 +21,6 @@ import {
   SlidersHorizontal,
   Sparkles,
   Square,
-  Sun,
   Trash2,
   Volume2,
   VolumeX,
@@ -78,7 +77,6 @@ import {
   isIOSNonStandalone,
   type NativeNotificationPermission,
 } from '../lib/nativeNotifications';
-import DrawingDefaultsModal from './DrawingDefaultsModal';
 import {
   CHART_SHORTCUT_DEFINITIONS,
   eventToShortcutCombo,
@@ -95,11 +93,14 @@ import { apiFetch } from '../lib/api';
 import { clearOfflineRememberMe, saveOfflineSecurityEnvelope, type OfflinePinVerifier } from '../lib/offlineAuth';
 import UniversalIndicatorsStudio from './UniversalIndicatorsStudio';
 import {
+  AUDIO_UNLOCK_EVENT,
   RINGTONE_CATALOG,
   RINGTONE_SETTINGS_EVENT,
+  isAudioAutoplayBlocked,
   loadRingtoneSettings,
   previewRingtone,
   stopPreview,
+  unlockRingtoneAudio,
   type NotificationCategoryKey,
   type RingtoneId,
   type RingtoneSettings,
@@ -1466,6 +1467,97 @@ function RingtoneAndPushSettingsCard() {
   const [busyPush, setBusyPush] = useState(false);
   const [pushNotice, setPushNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [previewingId, setPreviewingId] = useState<string | null>(null);
+  const [audioBlocked, setAudioBlocked] = useState<boolean>(() => isAudioAutoplayBlocked());
+  const [micDevices, setMicDevices] = useState<MediaDeviceInfo[]>([]);
+  const [speakerDevices, setSpeakerDevices] = useState<MediaDeviceInfo[]>([]);
+  const [testingMic, setTestingMic] = useState(false);
+  const [micLevel, setMicLevel] = useState(0);
+  const [micError, setMicError] = useState('');
+  const micStreamRef = React.useRef<MediaStream | null>(null);
+  const micCtxRef = React.useRef<AudioContext | null>(null);
+  const micTimerRef = React.useRef<number | null>(null);
+
+  const loadAudioDevices = React.useCallback(async () => {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) return;
+    try {
+      const list = await navigator.mediaDevices.enumerateDevices();
+      setMicDevices(list.filter((d) => d.kind === 'audioinput'));
+      setSpeakerDevices(list.filter((d) => d.kind === 'audiooutput'));
+    } catch {
+      // ignore permission-gated device list failures
+    }
+  }, []);
+
+  const stopMicTest = React.useCallback(() => {
+    if (micTimerRef.current !== null) {
+      window.clearInterval(micTimerRef.current);
+      micTimerRef.current = null;
+    }
+    if (micStreamRef.current) {
+      micStreamRef.current.getTracks().forEach((t) => {
+        try { t.stop(); } catch { /* ignore */ }
+      });
+      micStreamRef.current = null;
+    }
+    if (micCtxRef.current) {
+      void micCtxRef.current.close().catch(() => undefined);
+      micCtxRef.current = null;
+    }
+    setTestingMic(false);
+    setMicLevel(0);
+  }, []);
+
+  const startMicTest = async () => {
+    setMicError('');
+    if (testingMic) {
+      stopMicTest();
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setMicError('Microphone API unsupported in this browser/HTTP context.');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: prefs.preferredMicDeviceId ? { deviceId: { ideal: prefs.preferredMicDeviceId } } : true,
+      });
+      micStreamRef.current = stream;
+      void loadAudioDevices();
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) {
+        setMicError('WebAudio meter unavailable in this browser.');
+        stopMicTest();
+        return;
+      }
+      const ctx = new AudioCtx();
+      micCtxRef.current = ctx;
+      if (ctx.state === 'suspended') await ctx.resume();
+      const src = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 128;
+      src.connect(analyser);
+      const data = new Uint8Array(analyser.frequencyBinCount);
+      setTestingMic(true);
+      micTimerRef.current = window.setInterval(() => {
+        analyser.getByteFrequencyData(data);
+        let sum = 0;
+        for (let i = 0; i < data.length; i += 1) sum += data[i];
+        setMicLevel(Math.min(100, Math.round((sum / Math.max(1, data.length) / 255) * 180)));
+      }, 80);
+    } catch (err) {
+      const name = err instanceof Error ? err.name : '';
+      if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+        setMicError('Microphone permission denied. Browser lock icon se Allow karein.');
+      } else if (name === 'NotFoundError') {
+        setMicError('Koi microphone device nahi mila. Headset connect karein.');
+      } else {
+        setMicError(err instanceof Error ? err.message : 'Microphone test failed.');
+      }
+      stopMicTest();
+    }
+  };
 
   useEffect(() => {
     let alive = true;
@@ -1475,18 +1567,33 @@ function RingtoneAndPushSettingsCard() {
     void getPushStatusState().then((st) => {
       if (alive) setPushState(st);
     });
+    void loadAudioDevices();
     const onSettingsSync = () => setPrefs(loadRingtoneSettings());
+    const onUnlockSync = () => setAudioBlocked(isAudioAutoplayBlocked());
     window.addEventListener(RINGTONE_SETTINGS_EVENT, onSettingsSync);
+    window.addEventListener(AUDIO_UNLOCK_EVENT, onUnlockSync);
     return () => {
       alive = false;
       window.removeEventListener(RINGTONE_SETTINGS_EVENT, onSettingsSync);
+      window.removeEventListener(AUDIO_UNLOCK_EVENT, onUnlockSync);
       stopPreview();
+      stopMicTest();
     };
-  }, []);
+  }, [loadAudioDevices, stopMicTest]);
 
   const updatePrefs = async (patch: Partial<RingtoneSettings>) => {
     const next = await syncPushPreferencesToServer(patch);
     setPrefs(next);
+  };
+
+  const handleUnlockAudio = async () => {
+    const ok = await unlockRingtoneAudio();
+    setAudioBlocked(!ok);
+    previewRingtone(prefs.messageToneId, 'message', Math.max(0.4, prefs.volume));
+    setPushNotice({
+      type: ok ? 'ok' : 'err',
+      text: ok ? 'Browser audio unlocked & ready!' : 'Browser blocked audio — tap again or check tab mute.',
+    });
   };
 
   const handleEnablePush = async () => {
@@ -1568,6 +1675,106 @@ function RingtoneAndPushSettingsCard() {
         </span>
       </div>
 
+      {/* Permission Status + Unlock Audio */}
+      <div className="p-3 rounded-lg border border-[#302719] bg-[#050505] flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+        <div className="flex flex-wrap items-center gap-2">
+          <span
+            className={`px-2 py-0.5 rounded border font-bold ${
+              !audioBlocked
+                ? 'border-[#00D68F]/50 bg-[#00D68F]/10 text-[#00D68F]'
+                : 'border-[#FF4D5A]/50 bg-[#FF4D5A]/10 text-[#FF4D5A]'
+            }`}
+          >
+            AUDIO: {!audioBlocked ? 'UNLOCKED' : 'BLOCKED'}
+          </span>
+          <span
+            className={`px-2 py-0.5 rounded border font-bold ${
+              pushState.permission === 'granted'
+                ? 'border-[#00D68F]/50 bg-[#00D68F]/10 text-[#00D68F]'
+                : pushState.permission === 'denied'
+                ? 'border-[#FF4D5A]/50 bg-[#FF4D5A]/10 text-[#FF4D5A]'
+                : 'border-[#D4AF37]/50 bg-[#D4AF37]/10 text-[#F5D76E]'
+            }`}
+          >
+            NOTIFICATIONS: {String(pushState.permission).toUpperCase()}
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={() => void handleUnlockAudio()}
+          className="h-7 px-3 rounded bg-[#D4AF37] hover:bg-[#F5D76E] text-[#050505] text-[11px] font-bold cursor-pointer"
+        >
+          Unlock &amp; Test Speaker
+        </button>
+      </div>
+
+      {/* Microphone & Speaker Device Selection + Live Mic Test */}
+      <div className="p-3 rounded-lg border border-[#302719] bg-[#050505] space-y-3">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div className="space-y-1">
+            <label className="text-[11px] font-mono font-bold text-[#F5D76E]">MICROPHONE INPUT</label>
+            <select
+              value={prefs.preferredMicDeviceId || ''}
+              onChange={(e) => void updatePrefs({ preferredMicDeviceId: e.target.value })}
+              className="w-full h-9 px-2.5 rounded border border-[#302719] bg-[#0D0D0D] text-xs text-[#F5F5F5]"
+            >
+              <option value="">System Default Microphone</option>
+              {micDevices.map((d, idx) => (
+                <option key={d.deviceId || `mic-${idx}`} value={d.deviceId}>
+                  {d.label || `Microphone ${idx + 1}`}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="space-y-1">
+            <label className="text-[11px] font-mono font-bold text-[#F5D76E]">SPEAKER OUTPUT</label>
+            <select
+              value={prefs.preferredSpeakerDeviceId || ''}
+              onChange={(e) => void updatePrefs({ preferredSpeakerDeviceId: e.target.value })}
+              className="w-full h-9 px-2.5 rounded border border-[#302719] bg-[#0D0D0D] text-xs text-[#F5F5F5]"
+            >
+              <option value="">System Default Speaker</option>
+              {speakerDevices.map((d, idx) => (
+                <option key={d.deviceId || `spk-${idx}`} value={d.deviceId}>
+                  {d.label || `Speaker ${idx + 1}`}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            onClick={() => void startMicTest()}
+            className={`h-8 px-3 rounded border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer ${
+              testingMic
+                ? 'border-[#FF4D5A] bg-[#FF4D5A]/15 text-[#FF4D5A]'
+                : 'border-[#D4AF37]/60 bg-[#1A1710] text-[#F5D76E] hover:bg-[#D4AF37] hover:text-[#050505]'
+            }`}
+          >
+            {testingMic ? <Square className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
+            <span>{testingMic ? 'Stop Mic Test' : 'Test Microphone'}</span>
+          </button>
+          <div className="flex-1 min-w-[140px] space-y-1">
+            <div className="h-2 rounded-full bg-[#191919] border border-[#302719] overflow-hidden">
+              <div
+                className="h-full bg-gradient-to-r from-[#00D68F] via-[#F5D76E] to-[#D4AF37] transition-all duration-75"
+                style={{ width: `${micLevel}%` }}
+              />
+            </div>
+            <div className="text-[10px] font-mono text-[#A6A6A6]">
+              {testingMic ? `Speak to test mic — live level ${micLevel}%` : 'Tap Test Microphone to verify input level'}
+            </div>
+          </div>
+        </div>
+        {micError && (
+          <div className="p-2 rounded border border-[#FF4D5A]/40 bg-[#FF4D5A]/10 text-[11px] text-[#FF4D5A]">
+            {micError}
+          </div>
+        )}
+      </div>
+
       {/* Volume + Mute Bar */}
       <div className="p-3 rounded-lg border border-[#302719] bg-[#050505] flex flex-wrap items-center gap-3">
         <button
@@ -1580,7 +1787,7 @@ function RingtoneAndPushSettingsCard() {
           }`}
         >
           {prefs.muted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
-          <span>{prefs.muted ? 'Muted' : 'Sound Active'}</span>
+          <span>{prefs.muted ? 'Master Sound OFF' : 'Master Sound ON'}</span>
         </button>
 
         <div className="flex-1 min-w-[160px] flex items-center gap-2">
@@ -2108,7 +2315,6 @@ export function TerminalSettingsView({
   onLogout?: (revokeAll?: boolean) => Promise<void>;
 }) {
   const offsetMs = getServerClockOffsetMs();
-  const [drawingDefaultsOpen, setDrawingDefaultsOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const { voiceSettings, updateVoiceSettings, voices, speechSupported } = useVoiceSettings();
   const [isTestingVoice, setIsTestingVoice] = useState(false);
@@ -2355,77 +2561,8 @@ export function TerminalSettingsView({
             </a>
           </div>
           <p className="text-xs text-[#A6A6A6]">
-            Appearance theme, clock synchronization, mobile/desktop OS alerts, audio preferences, and data feed status
+            Clock synchronization, mobile/desktop OS alerts, audio &amp; microphone preferences, and account security (theme switcher is inside Chart Settings)
           </p>
-        </div>
-      </div>
-
-      {/* Appearance: Global Dark Mode / Light Gold Mode */}
-      <div className="bg-[#0D0D0D] border border-[#302719] rounded-lg p-4 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 className="font-display text-sm font-semibold text-[#F5D76E]">Appearance</h2>
-            <p className="text-xs text-[#A6A6A6]">
-              Switch global terminal theme between Dark Mode and Light Gold Mode across all pages, charts, and panels
-            </p>
-          </div>
-          <span className="px-2 py-0.5 rounded border border-[#D4AF37]/50 bg-[#1A1710] text-[10px] font-mono font-semibold text-[#F5D76E]">
-            {themeMode === 'dark' ? 'DARK MODE ACTIVE' : 'LIGHT GOLD MODE ACTIVE'}
-          </span>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <button
-            type="button"
-            onClick={() => onChangeThemeMode('dark')}
-            aria-pressed={themeMode === 'dark'}
-            className={`p-3.5 rounded-lg border text-left transition-colors cursor-pointer flex items-center justify-between gap-3 ${
-              themeMode === 'dark'
-                ? 'border-[#D4AF37] bg-[#D4AF37] text-[#050505] font-semibold'
-                : 'border-[#302719] bg-[#050505] hover:border-[#D4AF37] text-[#F5F5F5]'
-            }`}
-          >
-            <div className="flex items-center gap-2.5">
-              <Moon className="w-4 h-4 shrink-0" />
-              <div>
-                <div className="text-xs font-mono font-bold tracking-wide">DARK MODE</div>
-                <div className={`text-[11px] ${themeMode === 'dark' ? 'text-[#050505]/80' : 'text-[#A6A6A6]'}`}>
-                  Obsidian terminal &amp; golden accents
-                </div>
-              </div>
-            </div>
-            {themeMode === 'dark' && (
-              <span className="px-1.5 py-0.5 rounded bg-[#050505] text-[#F5D76E] text-[9px] font-mono font-bold">
-                ACTIVE
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onChangeThemeMode('light')}
-            aria-pressed={themeMode === 'light'}
-            className={`p-3.5 rounded-lg border text-left transition-colors cursor-pointer flex items-center justify-between gap-3 ${
-              themeMode === 'light'
-                ? 'border-[#D4AF37] bg-[#D4AF37] text-[#050505] font-semibold'
-                : 'border-[#302719] bg-[#050505] hover:border-[#D4AF37] text-[#F5F5F5]'
-            }`}
-          >
-            <div className="flex items-center gap-2.5">
-              <Sun className="w-4 h-4 shrink-0" />
-              <div>
-                <div className="text-xs font-mono font-bold tracking-wide">LIGHT GOLD MODE</div>
-                <div className={`text-[11px] ${themeMode === 'light' ? 'text-[#050505]/80' : 'text-[#A6A6A6]'}`}>
-                  Warm ivory surfaces &amp; institutional gold accents
-                </div>
-              </div>
-            </div>
-            {themeMode === 'light' && (
-              <span className="px-1.5 py-0.5 rounded bg-[#050505] text-[#F5D76E] text-[9px] font-mono font-bold">
-                ACTIVE
-              </span>
-            )}
-          </button>
         </div>
       </div>
 
@@ -2520,23 +2657,6 @@ export function TerminalSettingsView({
           </div>
           <div className="text-[#A6A6A6]">{exnessStatus.message}</div>
         </div>
-
-        <div className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
-            <div className="text-sm font-medium text-[#F5F5F5]">Global Chart Drawing Tool Defaults</div>
-            <div className="text-xs text-[#A6A6A6]">
-              Customize default stroke, fill, border, line style, opacity, font size &amp; extensions for every drawing tool
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={() => setDrawingDefaultsOpen(true)}
-            className="h-8 px-3 rounded border border-[#D4AF37]/70 bg-[#D4AF37]/15 hover:bg-[#D4AF37] hover:text-[#050505] text-xs font-mono font-semibold text-[#F5D76E] cursor-pointer whitespace-nowrap"
-          >
-            Configure Defaults
-          </button>
-        </div>
-
       </div>
 
       <RingtoneAndPushSettingsCard />
@@ -2835,8 +2955,6 @@ export function TerminalSettingsView({
           )}
         </div>
       )}
-
-      <DrawingDefaultsModal open={drawingDefaultsOpen} onClose={() => setDrawingDefaultsOpen(false)} />
     </div>
   );
 }

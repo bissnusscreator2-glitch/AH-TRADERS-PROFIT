@@ -6,6 +6,7 @@ import {
   ArrowRight,
   ArrowUpFromLine,
   ArrowUpRight,
+  BarChart2,
   Box,
   CalendarRange,
   CheckCircle2,
@@ -222,6 +223,7 @@ export const TOOL_GROUPS: ToolGroup[] = [
       { id: 'price_range', label: 'Price Range', icon: Ruler },
       { id: 'date_range', label: 'Date Range', icon: CalendarRange },
       { id: 'date_price_range', label: 'Date and Price Range', icon: Scale },
+      { id: 'volume_profile', label: 'Volume Profile (Real)', icon: BarChart2 },
       { id: 'long_pos', label: 'Long Position', icon: ArrowUpFromLine },
       { id: 'short_pos', label: 'Short Position', icon: ArrowDownFromLine },
       { id: 'rr_tool', label: 'Risk / Reward', icon: Scale },
@@ -820,6 +822,7 @@ export function SelectedDrawingPropertyBar({
     drawing.type === 'flat_top_bottom' ||
     drawing.type === 'disjoint_channel' ||
     drawing.type === 'date_range' ||
+    drawing.type === 'volume_profile' ||
     drawing.type === 'tp_tool' ||
     drawing.type === 'long_pos' ||
     drawing.type === 'short_pos' ||

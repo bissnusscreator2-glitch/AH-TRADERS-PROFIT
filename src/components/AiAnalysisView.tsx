@@ -512,10 +512,12 @@ export default function AiAnalysisView({
             </div>
           </div>
 
-          <FeedTelemetryStrip
-            feeds={snapshot.providerDiagnostics?.feedTelemetry}
-            title="CONNECTED FEEDS & HEARTBEAT DIAGNOSTICS"
-          />
+          {isAdmin && (
+            <FeedTelemetryStrip
+              feeds={snapshot.providerDiagnostics?.feedTelemetry}
+              title="CONNECTED FEEDS & HEARTBEAT DIAGNOSTICS"
+            />
+          )}
 
           <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-4 font-mono text-xs">
             <div>

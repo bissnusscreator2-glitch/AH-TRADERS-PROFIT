@@ -291,6 +291,7 @@ export function isSessionRefToolType(type: ChartDrawingType): boolean {
 
 const DEFAULT_DRAWING_LABELS: Partial<Record<ChartDrawingType, string>> = {
   sr_zone: 'S/R Zone',
+  volume_profile: 'Volume Profile',
   sl_tool: 'Stop Loss',
   tp_tool: 'Take Profit',
   ict_fvg: 'FVG',
@@ -2335,7 +2336,7 @@ export function hitTestDrawings(params: {
         if (distToSegment(x, y, x1, y1, x2, yAvg) <= wideLineTol) return { id: d.id, mode: 'move' };
       }
     } else if (
-      (isZoneBoxToolType(d.type) || d.type === 'date_range' || d.type === 'measure') &&
+      (isZoneBoxToolType(d.type) || d.type === 'date_range' || d.type === 'volume_profile' || d.type === 'measure') &&
       d.points.length === 2
     ) {
       const x1 = coordForTime(d.points[0].time);
@@ -2345,8 +2346,8 @@ export function hitTestDrawings(params: {
       if (x1 !== null && y1 !== null && x2 !== null && y2 !== null) {
         const minX = Math.min(x1, x2);
         const maxX = d.extendRight ? chartRight : Math.max(x1, x2);
-        const minY = d.type === 'date_range' ? 0 : Math.min(y1, y2);
-        const maxY = d.type === 'date_range' ? 9999 : Math.max(y1, y2);
+        const minY = d.type === 'date_range' || d.type === 'volume_profile' ? 0 : Math.min(y1, y2);
+        const maxY = d.type === 'date_range' || d.type === 'volume_profile' ? 9999 : Math.max(y1, y2);
         if (x >= minX - zonePad && x <= maxX + zonePad && y >= minY - zonePad && y <= maxY + zonePad) {
           return { id: d.id, mode: 'move' };
         }
@@ -4539,6 +4540,161 @@ export function renderChartOverlay(params: {
         ctx.lineTo(rx + rw, plotBottom);
         ctx.stroke();
         drawTag(rx + rw / 2 - 36, 36, `${barsCount} bars · ${durTxt}`, '#F5D76E');
+      }
+    } else if (d.type === 'volume_profile' && d.points.length === 2) {
+      const x1 = coordForTime(d.points[0].time);
+      const x2 = coordForTime(d.points[1].time);
+      if (x1 !== null && x2 !== null) {
+        const tMin = Math.min(d.points[0].time, d.points[1].time);
+        const tMax = Math.max(d.points[0].time, d.points[1].time);
+        const rx = Math.min(x1, x2);
+        const rw = Math.max(12, Math.abs(x2 - x1));
+        const slice = candles.filter((c) => c.time >= tMin && c.time <= tMax);
+
+        ctx.save();
+        ctx.fillStyle = hexToRgba(color, 0.06);
+        ctx.fillRect(rx, 0, rw, plotBottom);
+        ctx.strokeStyle = hexToRgba(color, 0.65);
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(rx, 0);
+        ctx.lineTo(rx, plotBottom);
+        ctx.moveTo(rx + rw, 0);
+        ctx.lineTo(rx + rw, plotBottom);
+        ctx.stroke();
+
+        if (slice.length > 0) {
+          let lowP = Infinity;
+          let highP = -Infinity;
+          let hasRealVol = false;
+          for (const c of slice) {
+            if (c.low < lowP) lowP = c.low;
+            if (c.high > highP) highP = c.high;
+            if ((c.volume || 0) > 0) hasRealVol = true;
+          }
+          const span = Math.max(1e-9, highP - lowP);
+          const binsCount = 24;
+          const step = span / binsCount;
+          const upBins = new Array<number>(binsCount).fill(0);
+          const downBins = new Array<number>(binsCount).fill(0);
+
+          for (const c of slice) {
+            const rawVol = hasRealVol ? Math.max(0, c.volume || 0) : Math.max(1e-9, c.high - c.low);
+            if (rawVol <= 0) continue;
+            const cSpan = Math.max(1e-9, c.high - c.low);
+            const isBull = c.close >= c.open;
+            const loIdx = Math.max(0, Math.min(binsCount - 1, Math.floor((c.low - lowP) / step)));
+            const hiIdx = Math.max(0, Math.min(binsCount - 1, Math.floor((c.high - lowP) / step)));
+            const touched = Math.max(1, hiIdx - loIdx + 1);
+            for (let b = loIdx; b <= hiIdx; b += 1) {
+              const bLow = lowP + b * step;
+              const bHigh = bLow + step;
+              const overlap = Math.max(0, Math.min(c.high, bHigh) - Math.max(c.low, bLow));
+              const weight = cSpan > 1e-8 ? overlap / cSpan : 1 / touched;
+              if (isBull) upBins[b] += rawVol * weight;
+              else downBins[b] += rawVol * weight;
+            }
+          }
+
+          let maxBinVol = 0;
+          let totalVol = 0;
+          let pocIdx = 0;
+          const totBins = upBins.map((u, i) => {
+            const t = u + downBins[i];
+            totalVol += t;
+            if (t > maxBinVol) {
+              maxBinVol = t;
+              pocIdx = i;
+            }
+            return t;
+          });
+
+          // 70% Value Area calculation expanding outward from POC
+          const targetVa = totalVol * 0.7;
+          let vaVol = totBins[pocIdx] || 0;
+          let vaLo = pocIdx;
+          let vaHi = pocIdx;
+          while (vaVol < targetVa && (vaLo > 0 || vaHi < binsCount - 1)) {
+            const nextLo = vaLo > 0 ? totBins[vaLo - 1] : -1;
+            const nextHi = vaHi < binsCount - 1 ? totBins[vaHi + 1] : -1;
+            if (nextHi >= nextLo && vaHi < binsCount - 1) {
+              vaHi += 1;
+              vaVol += totBins[vaHi];
+            } else if (vaLo > 0) {
+              vaLo -= 1;
+              vaVol += totBins[vaLo];
+            } else {
+              break;
+            }
+          }
+
+          const maxBarW = Math.max(16, rw * 0.78);
+          for (let i = 0; i < binsCount; i += 1) {
+            const tot = totBins[i];
+            if (tot <= 0 || maxBinVol <= 0) continue;
+            const pBot = lowP + i * step;
+            const pTop = pBot + step;
+            const yTop = series.priceToCoordinate(pTop);
+            const yBot = series.priceToCoordinate(pBot);
+            if (yTop === null || yBot === null) continue;
+            const barY = Math.min(yTop, yBot) + 0.5;
+            const barH = Math.max(1.5, Math.abs(yBot - yTop) - 1);
+            const inVa = i >= vaLo && i <= vaHi;
+            const upW = (upBins[i] / maxBinVol) * maxBarW;
+            const dnW = (downBins[i] / maxBinVol) * maxBarW;
+            const alpha = i === pocIdx ? 0.85 : inVa ? 0.62 : 0.3;
+            ctx.fillStyle = `rgba(0, 214, 143, ${alpha})`;
+            ctx.fillRect(rx, barY, upW, barH);
+            ctx.fillStyle = `rgba(255, 77, 90, ${alpha})`;
+            ctx.fillRect(rx + upW, barY, dnW, barH);
+          }
+
+          const pocPrice = lowP + (pocIdx + 0.5) * step;
+          const vahPrice = lowP + (vaHi + 1) * step;
+          const valPrice = lowP + vaLo * step;
+          const yPoc = series.priceToCoordinate(pocPrice);
+          const yVah = series.priceToCoordinate(vahPrice);
+          const yVal = series.priceToCoordinate(valPrice);
+
+          if (yVah !== null) {
+            ctx.strokeStyle = 'rgba(245, 215, 110, 0.55)';
+            ctx.setLineDash([4, 4]);
+            ctx.beginPath();
+            ctx.moveTo(rx, yVah);
+            ctx.lineTo(rx + rw, yVah);
+            ctx.stroke();
+          }
+          if (yVal !== null) {
+            ctx.strokeStyle = 'rgba(245, 215, 110, 0.55)';
+            ctx.setLineDash([4, 4]);
+            ctx.beginPath();
+            ctx.moveTo(rx, yVal);
+            ctx.lineTo(rx + rw, yVal);
+            ctx.stroke();
+          }
+          ctx.setLineDash([]);
+          if (yPoc !== null) {
+            ctx.strokeStyle = '#FFD700';
+            ctx.lineWidth = 1.8;
+            ctx.beginPath();
+            ctx.moveTo(rx, yPoc);
+            ctx.lineTo(rx + rw, yPoc);
+            ctx.stroke();
+            drawTag(rx + rw - 110, Math.max(16, yPoc - 10), `POC ${pocPrice.toFixed(decimals)}`, '#FFD700');
+          }
+
+          const volFmt = hasRealVol
+            ? totalVol >= 1_000_000
+              ? `${(totalVol / 1_000_000).toFixed(2)}M`
+              : totalVol >= 1000
+              ? `${(totalVol / 1000).toFixed(1)}K`
+              : totalVol.toFixed(0)
+            : 'Range Est.';
+          drawTag(rx + 4, 24, `VP (${slice.length} bars · ${volFmt})`, '#F5D76E');
+        } else {
+          drawTag(rx + 4, 24, 'VP · Select bars with candles', '#F5D76E');
+        }
+        ctx.restore();
       }
     } else if ((d.type === 'brush' || d.type === 'highlighter') && d.points.length > 1) {
       ctx.save();

@@ -1096,6 +1096,7 @@ export type ChartDrawingType =
   | 'price_range'
   | 'date_range'
   | 'date_price_range'
+  | 'volume_profile'
   | 'long_pos'
   | 'short_pos'
   | 'rr_tool'

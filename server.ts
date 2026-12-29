@@ -347,6 +347,7 @@ import {
   endGlobalMeeting,
   evaluateMeetingUserAccess,
   findParticipantMeetingTypes,
+  getDynamicMeetingIceConfig,
   getMeetingIceConfig,
   getMeetingSfuStatus,
   getMeetingSlotsSummary,
@@ -5024,8 +5025,8 @@ app.get('/api/meeting/sfu-status', requireSession, (_req, res) => {
   res.json(getMeetingSfuStatus());
 });
 
-app.get('/api/meeting/ice-config', requireSession, (req: AuthedRequest, res) => {
-  res.json(getMeetingIceConfig(req.session?.sub));
+app.get('/api/meeting/ice-config', requireSession, async (req: AuthedRequest, res) => {
+  res.json(await getDynamicMeetingIceConfig(req.session?.sub));
 });
 
 app.post('/api/meeting/diagnostics', requireSession, (req: AuthedRequest, res) => {

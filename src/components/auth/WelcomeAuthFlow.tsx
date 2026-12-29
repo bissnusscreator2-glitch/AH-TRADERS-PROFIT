@@ -972,9 +972,15 @@ export default function WelcomeAuthFlow({ notice, onAuthenticated }: WelcomeAuth
   };
 
   return (
-    <div className="min-h-screen w-full bg-[#050505] text-[#F5F5F5] flex flex-col relative overflow-x-hidden">
+    <div
+      className={`w-full bg-[#050505] text-[#F5F5F5] flex flex-col relative overflow-x-hidden ${
+        screen === 'WELCOME'
+          ? 'h-[100dvh] overflow-hidden md:h-auto md:min-h-screen md:overflow-visible md:overflow-x-hidden'
+          : 'min-h-[100dvh] md:min-h-screen'
+      }`}
+    >
       {/* Clean 3-Zone Top Bar */}
-      <header className="relative z-20 flex items-center justify-between gap-4 sm:gap-6 px-4 sm:px-8 py-3.5 border-b border-[#302719]/80 bg-[#050505]/95 backdrop-blur-md">
+      <header className="relative z-20 flex items-center justify-between gap-2 sm:gap-6 px-3 sm:px-8 pt-[max(0.5rem,env(safe-area-inset-top))] pb-2 sm:py-3.5 border-b border-[#302719]/80 bg-[#050505]/95 backdrop-blur-md shrink-0">
         <div className="flex items-center gap-0.5 shrink-0">
           <button
             type="button"
@@ -1179,15 +1185,62 @@ export default function WelcomeAuthFlow({ notice, onAuthenticated }: WelcomeAuth
           <button
             type="button"
             onClick={() => setAssistantOpen((v) => !v)}
-            className="px-3.5 py-2 text-xs font-semibold rounded-lg border border-[#D4AF37]/70 bg-[#0D0D0D] text-[#F5D76E] hover:bg-[#1A1508] hover:border-[#F5D76E] whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+            className="px-2.5 sm:px-3.5 py-1.5 sm:py-2 text-[11px] sm:text-xs font-semibold rounded-lg border border-[#D4AF37]/70 bg-[#0D0D0D] text-[#F5D76E] hover:bg-[#1A1508] hover:border-[#F5D76E] whitespace-nowrap shrink-0 cursor-pointer transition-colors"
           >
             Help Assistant
           </button>
         </div>
       </header>
 
+      {/* Compact Mobile Navigation Bar (Overview | Create Account | Login | Recovery) */}
+      <nav
+        aria-label="Mobile account navigation"
+        className="md:hidden relative z-10 flex items-center justify-around gap-1 px-2 py-1.5 border-b border-[#302719]/70 bg-[#080808]/95 text-[11px] font-medium shrink-0"
+      >
+        {[
+          { id: 'WELCOME' as const, label: 'Overview', action: () => setScreen('WELCOME') },
+          {
+            id: 'REGISTER' as const,
+            label: 'Create Account',
+            action: () => {
+              setRegStep(1);
+              setScreen('REGISTER');
+            },
+          },
+          {
+            id: 'LOGIN' as const,
+            label: 'Login',
+            action: () => {
+              setLoginChallengeId('');
+              setScreen('LOGIN');
+            },
+          },
+          { id: 'FORGOT' as const, label: 'Recovery', action: () => setScreen('FORGOT') },
+        ].map((navItem) => {
+          const isActive = screen === navItem.id;
+          return (
+            <button
+              key={navItem.id}
+              type="button"
+              onClick={() => {
+                clearAlerts();
+                navItem.action();
+              }}
+              className={`relative px-2 py-1 whitespace-nowrap cursor-pointer transition-colors ${
+                isActive ? 'text-[#F5D76E] font-bold' : 'text-[#C8C8C8]'
+              }`}
+            >
+              {navItem.label}
+              {isActive && (
+                <span className="absolute left-1 right-1 -bottom-0.5 h-0.5 rounded-full bg-[#F5D76E]" />
+              )}
+            </button>
+          );
+        })}
+      </nav>
+
       {/* Main Content */}
-      <main className="flex-1 flex flex-col relative">
+      <main className="flex-1 flex flex-col relative min-h-0">
         {!isOnline && (
           <div
             role="status"
@@ -1200,8 +1253,8 @@ export default function WelcomeAuthFlow({ notice, onAuthenticated }: WelcomeAuth
           </div>
         )}
         {screen === 'WELCOME' ? (
-          <section className="flex-1 flex items-center justify-center p-2 sm:p-4 lg:p-6">
-            <div className="relative w-full max-w-[1440px] min-h-[calc(100vh-110px)] rounded-2xl border border-[#D4AF37]/45 bg-[#050505] shadow-[0_0_50px_rgba(212,175,55,0.12)] overflow-hidden grid grid-cols-1 lg:grid-cols-12 items-stretch">
+          <section className="flex-1 flex items-center justify-center p-1.5 sm:p-4 lg:p-6 min-h-0 overflow-hidden">
+            <div className="relative w-full max-w-[1440px] h-full md:h-auto md:min-h-[calc(100vh-110px)] rounded-xl sm:rounded-2xl border border-[#D4AF37]/45 bg-[#050505] shadow-[0_0_50px_rgba(212,175,55,0.12)] overflow-hidden grid grid-cols-1 lg:grid-cols-12 items-stretch">
               {/* Background Architectural Gold Dotted Matrix + Sweeping Arcs */}
               <div className="absolute inset-0 pointer-events-none overflow-hidden">
                 {/* Ambient warm gold top-left & bottom-right lighting */}
@@ -1267,60 +1320,60 @@ export default function WelcomeAuthFlow({ notice, onAuthenticated }: WelcomeAuth
               </div>
 
               {/* Left Hero Content Column */}
-              <div className="lg:col-span-6 relative z-10 flex flex-col justify-between px-6 sm:px-10 lg:px-14 py-10 lg:py-12">
-                <div className="space-y-6 my-auto">
+              <div className="lg:col-span-6 relative z-10 flex flex-col justify-between px-4 sm:px-10 lg:px-14 py-3 sm:py-8 lg:py-12 pb-[max(0.75rem,env(safe-area-inset-bottom))] lg:pb-12 h-full min-h-0">
+                <div className="space-y-2.5 sm:space-y-5 lg:space-y-6 my-auto">
                   {/* Compact mobile bull emblem preview */}
-                  <div className="flex md:hidden items-center justify-center">
+                  <div className="flex md:hidden items-center justify-center -mt-1">
                     <img
                       src={goldenBullImg}
                       alt="AH TRADING Golden Bull"
-                      className="w-40 h-40 object-contain dark:mix-blend-screen [mask-image:radial-gradient(closest-side,black_58%,transparent_98%)]"
+                      className="w-[min(36vw,148px)] max-h-[19dvh] aspect-square object-contain dark:mix-blend-screen [mask-image:radial-gradient(closest-side,black_58%,transparent_98%)]"
                     />
                   </div>
 
                   {/* Institutional Tag */}
-                  <div className="inline-flex items-center gap-2.5 px-3.5 py-1.5 rounded-lg border border-[#D4AF37]/45 bg-[#120F07]/90 w-fit">
-                    <span className="w-5 h-5 rounded-md bg-[#D4AF37]/20 border border-[#D4AF37]/50 inline-flex items-center justify-center text-[#F5D76E]">
-                      <BarChart3 className="w-3.5 h-3.5" />
+                  <div className="inline-flex items-center gap-2 px-2.5 sm:px-3.5 py-1 sm:py-1.5 rounded-lg border border-[#D4AF37]/45 bg-[#120F07]/90 w-fit mx-auto md:mx-0">
+                    <span className="w-4 h-4 sm:w-5 sm:h-5 rounded-md bg-[#D4AF37]/20 border border-[#D4AF37]/50 inline-flex items-center justify-center text-[#F5D76E]">
+                      <BarChart3 className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
                     </span>
-                    <span className="text-xs font-medium tracking-wide text-[#F5D76E]">
+                    <span className="text-[11px] sm:text-xs font-medium tracking-wide text-[#F5D76E]">
                       Institutional Trading Terminal
                     </span>
                   </div>
 
                   {/* Hero Heading */}
-                  <div className="space-y-1.5 max-w-xl">
-                    <h1 className="font-display tracking-tight leading-[1.06]">
-                      <span className="block text-3xl sm:text-4xl lg:text-[44px] font-extrabold text-[#FFFFFF]">
+                  <div className="space-y-1 max-w-xl text-center md:text-left">
+                    <h1 className="font-display tracking-tight leading-[1.04]">
+                      <span className="block text-2xl sm:text-4xl lg:text-[44px] font-extrabold text-[#FFFFFF]">
                         Welcome to
                       </span>
-                      <span className="block text-4xl sm:text-5xl lg:text-[58px] font-black tracking-tight text-[#F5D76E] drop-shadow-[0_2px_18px_rgba(212,175,55,0.28)]">
+                      <span className="block text-[32px] sm:text-5xl lg:text-[58px] font-black tracking-tight bg-gradient-to-b from-[#FFF3C0] via-[#F5D76E] to-[#C99B2B] bg-clip-text text-transparent drop-shadow-[0_2px_18px_rgba(212,175,55,0.28)]">
                         AH TRADING
                       </span>
                     </h1>
-                    <p className="text-sm sm:text-base font-semibold tracking-wide text-[#EAEAEA] pt-1">
+                    <p className="text-xs sm:text-base font-semibold tracking-wide text-[#EAEAEA] pt-0.5">
                       Trade <span className="text-[#F5D76E]">Smarter</span>
-                      <span className="mx-2 text-[#D4AF37]">•</span>
+                      <span className="mx-1.5 sm:mx-2 text-[#D4AF37]">•</span>
                       Analyze <span className="text-[#F5D76E]">Better</span>
-                      <span className="mx-2 text-[#D4AF37]">•</span>
+                      <span className="mx-1.5 sm:mx-2 text-[#D4AF37]">•</span>
                       Grow <span className="text-[#F5D76E]">Bigger</span>
                     </p>
                   </div>
 
                   {/* Supporting Copy */}
-                  <p className="text-sm sm:text-[15px] text-[#C8C8C8] leading-relaxed max-w-md">
-                    Sign in with verified account protection or create your permanent trader ID to access live charts, institutional analysis, and trade execution.
+                  <p className="text-xs sm:text-[15px] text-[#C8C8C8] leading-snug sm:leading-relaxed max-w-md text-center md:text-left mx-auto md:mx-0">
+                    Sign in with verified protection or create your permanent trader ID to access live charts, institutional analysis, and trade execution.
                   </p>
 
-                  {/* Primary Action Buttons (Zero square AH button) */}
-                  <div className="flex flex-wrap items-center gap-3.5 pt-1">
+                  {/* Primary Action Buttons */}
+                  <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2.5 sm:gap-3.5 pt-0.5">
                     <button
                       type="button"
                       onClick={() => {
                         clearAlerts();
                         setScreen('CHOOSE');
                       }}
-                      className="min-h-[48px] px-7 py-3 rounded-xl bg-gradient-to-b from-[#FFE68A] via-[#F5D76E] to-[#C99B2B] hover:brightness-105 text-[#050505] text-sm font-extrabold tracking-wide inline-flex items-center gap-2.5 shadow-[0_6px_26px_rgba(212,175,55,0.35)] transition-all whitespace-nowrap shrink-0 cursor-pointer"
+                      className="min-h-[44px] sm:min-h-[48px] px-6 sm:px-7 py-2.5 sm:py-3 rounded-xl bg-gradient-to-b from-[#FFE68A] via-[#F5D76E] to-[#C99B2B] hover:brightness-105 text-[#050505] text-sm font-extrabold tracking-wide inline-flex items-center justify-center gap-2.5 shadow-[0_6px_26px_rgba(212,175,55,0.35)] transition-all whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       <span className="w-5 h-5 rounded-full bg-[#050505] text-[#F5D76E] inline-flex items-center justify-center">
                         <ArrowRight className="w-3.5 h-3.5" />
@@ -1335,7 +1388,7 @@ export default function WelcomeAuthFlow({ notice, onAuthenticated }: WelcomeAuth
                         setRegStep(1);
                         setScreen('REGISTER');
                       }}
-                      className="min-h-[48px] px-6 py-3 rounded-xl border border-[#D4AF37]/60 bg-[#0D0D0D]/85 hover:bg-[#17130A] hover:border-[#F5D76E] text-[#F5F5F5] text-sm font-semibold inline-flex items-center gap-2.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      className="min-h-[42px] sm:min-h-[48px] px-5 sm:px-6 py-2 sm:py-3 rounded-xl border border-[#D4AF37]/60 bg-[#0D0D0D]/85 hover:bg-[#17130A] hover:border-[#F5D76E] text-[#F5F5F5] text-sm font-semibold inline-flex items-center justify-center gap-2.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       <UserPlus className="w-4 h-4 text-[#F5D76E]" />
                       <span>Create Account</span>
@@ -1343,7 +1396,7 @@ export default function WelcomeAuthFlow({ notice, onAuthenticated }: WelcomeAuth
                   </div>
 
                   {/* 4 Trust Indicators */}
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-4 max-w-lg border-t border-[#D4AF37]/20">
+                  <div className="grid grid-cols-4 divide-x divide-[#D4AF37]/25 pt-2.5 sm:pt-4 max-w-lg border-t border-[#D4AF37]/20 mx-auto md:mx-0">
                     {[
                       { icon: ShieldCheck, line1: 'Secure', line2: '& Trusted' },
                       { icon: Zap, line1: 'Real-Time', line2: 'Analysis' },
@@ -1352,9 +1405,9 @@ export default function WelcomeAuthFlow({ notice, onAuthenticated }: WelcomeAuth
                     ].map((item) => {
                       const Icon = item.icon;
                       return (
-                        <div key={item.line1} className="flex flex-col items-center text-center gap-1.5 px-1 py-1">
-                          <Icon className="w-5 h-5 text-[#F5D76E]" />
-                          <div className="text-[11px] leading-tight font-medium text-[#D6D6D6]">
+                        <div key={item.line1} className="flex flex-col items-center text-center gap-1 px-0.5 py-0.5">
+                          <Icon className="w-4 h-4 sm:w-5 sm:h-5 text-[#F5D76E]" />
+                          <div className="text-[10px] sm:text-[11px] leading-tight font-medium text-[#D6D6D6]">
                             <div>{item.line1}</div>
                             {item.line2 && <div>{item.line2}</div>}
                           </div>
@@ -1365,9 +1418,9 @@ export default function WelcomeAuthFlow({ notice, onAuthenticated }: WelcomeAuth
                 </div>
 
                 {/* Bottom Tagline */}
-                <div className="pt-6 flex items-center gap-3 text-[11px] font-mono tracking-[0.28em] text-[#F5D76E]/85">
-                  <span className="h-px w-8 sm:w-12 bg-[#D4AF37]/45" />
-                  <span>YOUR SUCCESS, OUR PRIORITY</span>
+                <div className="pt-2 sm:pt-6 flex items-center justify-center md:justify-start gap-2 sm:gap-3 text-[9px] sm:text-[11px] font-mono tracking-[0.22em] sm:tracking-[0.28em] text-[#F5D76E]/85 shrink-0">
+                  <span className="h-px w-6 sm:w-12 bg-[#D4AF37]/45" />
+                  <span className="whitespace-nowrap">YOUR SUCCESS, OUR PRIORITY</span>
                   <span className="h-px flex-1 max-w-[120px] bg-[#D4AF37]/45" />
                 </div>
               </div>
