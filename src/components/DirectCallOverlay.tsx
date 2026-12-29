@@ -137,6 +137,46 @@ export default function DirectCallOverlay({ currentUserId, sendWsMessage }: Dire
   const localAnalyserRef = useRef<AnalyserNode | null>(null);
   const remoteAnalyserRef = useRef<AnalyserNode | null>(null);
   const audioPrimedRef = useRef(false);
+  const seenCallSigIdsRef = useRef<Set<string>>(new Set());
+
+  const sendCallSignal = useCallback(
+    async (
+      type:
+        | 'call:invite'
+        | 'call:accept'
+        | 'call:reject'
+        | 'call:cancel'
+        | 'call:end'
+        | 'call:rtc_offer'
+        | 'call:rtc_answer'
+        | 'call:rtc_ice',
+      payload: Record<string, unknown>
+    ): Promise<{ ok: boolean; busy?: boolean; wsDelivered?: number }> => {
+      const normalized: Record<string, unknown> = { ...payload };
+      if ((type === 'call:rtc_offer' || type === 'call:rtc_answer') && normalized.sdp) {
+        const s = normalized.sdp as RTCSessionDescription | RTCSessionDescriptionInit | string;
+        if (typeof s === 'object' && s && typeof s.type === 'string' && typeof s.sdp === 'string') {
+          normalized.sdp = { type: s.type, sdp: s.sdp };
+        }
+      }
+      const wsSent = sendWsMessage({ type, payload: normalized });
+      if (type === 'call:rtc_ice' && wsSent) {
+        return { ok: true, wsDelivered: 1 };
+      }
+      try {
+        const res = await apiFetch<{ ok?: boolean; busy?: boolean; wsDelivered?: number }>('/api/direct-call/signal', {
+          method: 'POST',
+          body: JSON.stringify({ type, payload: normalized }),
+        });
+        return { ok: Boolean(res?.ok), busy: Boolean(res?.busy), wsDelivered: res?.wsDelivered };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '';
+        if (/busy/i.test(msg)) return { ok: false, busy: true };
+        return { ok: wsSent };
+      }
+    },
+    [sendWsMessage]
+  );
 
   useEffect(() => {
     callRef.current = call;
@@ -519,19 +559,16 @@ export default function DirectCallOverlay({ currentUserId, sendWsMessage }: Dire
       try {
         const offer = await pc.createOffer({ iceRestart: true });
         await pc.setLocalDescription(offer);
-        sendWsMessage({
-          type: 'call:rtc_offer',
-          payload: {
-            callId: activeCall.callId,
-            targetTraderId: activeCall.peer.traderId,
-            sdp: pc.localDescription || offer,
-          },
+        void sendCallSignal('call:rtc_offer', {
+          callId: activeCall.callId,
+          targetTraderId: activeCall.peer.traderId,
+          sdp: pc.localDescription || offer,
         });
       } catch {
         // ignore transient restart failure
       }
     },
-    [sendWsMessage]
+    [sendCallSignal]
   );
 
   const createPeerForCall = useCallback(
@@ -559,13 +596,10 @@ export default function DirectCallOverlay({ currentUserId, sendWsMessage }: Dire
         if (!ev.candidate) return;
         const cur = callRef.current;
         if (!cur) return;
-        sendWsMessage({
-          type: 'call:rtc_ice',
-          payload: {
-            callId: cur.callId,
-            targetTraderId: cur.peer.traderId,
-            candidate: ev.candidate.toJSON(),
-          },
+        void sendCallSignal('call:rtc_ice', {
+          callId: cur.callId,
+          targetTraderId: cur.peer.traderId,
+          candidate: ev.candidate.toJSON(),
         });
       };
 
@@ -618,9 +652,9 @@ export default function DirectCallOverlay({ currentUserId, sendWsMessage }: Dire
               ? 'Connection failed (Firewall/Relay unreachable)'
               : 'Cross-network ICE failed (STUN only — configure TURN relay for separate mobile/Wi-Fi networks)';
             finishCallWithNotice(note);
-            sendWsMessage({
-              type: 'call:end',
-              payload: { callId: activeCall.callId, targetTraderId: activeCall.peer.traderId },
+            void sendCallSignal('call:end', {
+              callId: activeCall.callId,
+              targetTraderId: activeCall.peer.traderId,
             });
           }
         }
@@ -631,7 +665,7 @@ export default function DirectCallOverlay({ currentUserId, sendWsMessage }: Dire
 
       return pc;
     },
-    [attachRemoteAudioStream, finishCallWithNotice, sendWsMessage, triggerIceRestart]
+    [attachRemoteAudioStream, finishCallWithNotice, sendCallSignal, triggerIceRestart]
   );
 
   const acquireCallMedia = useCallback(
@@ -719,21 +753,26 @@ export default function DirectCallOverlay({ currentUserId, sendWsMessage }: Dire
         const stream = await acquireCallMedia(mode, 'user');
         setCall((prev) => (prev && prev.callId === callId ? { ...prev, statusNote: 'Ringing...' } : prev));
         createPeerForCall(nextCall, stream);
-        sendWsMessage({
-          type: 'call:invite',
-          payload: {
-            callId,
-            targetTraderId: peer.traderId,
-            mode,
-          },
+        const invRes = await sendCallSignal('call:invite', {
+          callId,
+          targetTraderId: peer.traderId,
+          mode,
         });
+        if (!invRes.ok && invRes.busy) {
+          finishCallWithNotice('Line busy');
+          return;
+        }
+        if (invRes.wsDelivered === 0) {
+          setCall((prev) =>
+            prev && prev.callId === callId && prev.phase === 'OUTGOING'
+              ? { ...prev, statusNote: 'Ringing (waiting for user to come online)...' }
+              : prev
+          );
+        }
         ringTimerRef.current = window.setTimeout(() => {
           const cur = callRef.current;
           if (cur && cur.callId === callId && cur.phase === 'OUTGOING') {
-            sendWsMessage({
-              type: 'call:cancel',
-              payload: { callId, targetTraderId: cur.peer.traderId },
-            });
+            void sendCallSignal('call:cancel', { callId, targetTraderId: cur.peer.traderId });
             finishCallWithNotice('No answer');
           }
         }, 45_000);
@@ -747,7 +786,7 @@ export default function DirectCallOverlay({ currentUserId, sendWsMessage }: Dire
       currentUserId,
       finishCallWithNotice,
       refreshIceConfig,
-      sendWsMessage,
+      sendCallSignal,
       unlockDirectAudio,
     ]
   );
@@ -777,13 +816,10 @@ export default function DirectCallOverlay({ currentUserId, sendWsMessage }: Dire
       try {
         const stream = await acquireCallMedia(finalMode, 'user');
         createPeerForCall(updatedCall, stream);
-        sendWsMessage({
-          type: 'call:accept',
-          payload: {
-            callId: cur.callId,
-            targetTraderId: cur.peer.traderId,
-            mode: finalMode,
-          },
+        await sendCallSignal('call:accept', {
+          callId: cur.callId,
+          targetTraderId: cur.peer.traderId,
+          mode: finalMode,
         });
         handshakeTimeoutRef.current = window.setTimeout(() => {
           const latest = callRef.current;
@@ -792,18 +828,17 @@ export default function DirectCallOverlay({ currentUserId, sendWsMessage }: Dire
               prev && prev.callId === cur.callId
                 ? {
                     ...prev,
-                    statusNote: turnConfiguredRef.current
-                      ? 'Still negotiating network...'
-                      : 'NAT/Firewall delay (TURN relay not configured for separate mobile networks)',
+                    statusNote: 'Still negotiating network...',
                   }
                 : prev
             );
           }
         }, 12_000);
       } catch (err) {
-        sendWsMessage({
-          type: 'call:reject',
-          payload: { callId: cur.callId, targetTraderId: cur.peer.traderId, reason: 'media_error' },
+        void sendCallSignal('call:reject', {
+          callId: cur.callId,
+          targetTraderId: cur.peer.traderId,
+          reason: 'media_error',
         });
         finishCallWithNotice(formatMediaError(err));
       }
@@ -813,7 +848,7 @@ export default function DirectCallOverlay({ currentUserId, sendWsMessage }: Dire
       createPeerForCall,
       finishCallWithNotice,
       refreshIceConfig,
-      sendWsMessage,
+      sendCallSignal,
       unlockDirectAudio,
     ]
   );
@@ -822,24 +857,22 @@ export default function DirectCallOverlay({ currentUserId, sendWsMessage }: Dire
     const cur = callRef.current;
     if (!cur) return;
     stopRinging();
-    sendWsMessage({
-      type: 'call:reject',
-      payload: { callId: cur.callId, targetTraderId: cur.peer.traderId, reason: 'declined' },
+    void sendCallSignal('call:reject', {
+      callId: cur.callId,
+      targetTraderId: cur.peer.traderId,
+      reason: 'declined',
     });
     finishCallWithNotice('Declined');
-  }, [finishCallWithNotice, sendWsMessage]);
+  }, [finishCallWithNotice, sendCallSignal]);
 
   const hangupCall = useCallback(() => {
     const cur = callRef.current;
     if (!cur) return;
     stopRinging();
     const msgType = cur.phase === 'OUTGOING' ? 'call:cancel' : 'call:end';
-    sendWsMessage({
-      type: msgType,
-      payload: { callId: cur.callId, targetTraderId: cur.peer.traderId },
-    });
+    void sendCallSignal(msgType, { callId: cur.callId, targetTraderId: cur.peer.traderId });
     finishCallWithNotice('Call ended');
-  }, [finishCallWithNotice, sendWsMessage]);
+  }, [finishCallWithNotice, sendCallSignal]);
 
   const toggleMic = () => {
     const next = !micMuted;
@@ -917,16 +950,26 @@ export default function DirectCallOverlay({ currentUserId, sendWsMessage }: Dire
 
     const onWsEvent = async (ev: Event) => {
       const detail = (ev as CustomEvent<{ type?: string; payload?: Record<string, any> }>).detail;
-      if (!detail?.type) return;
+      if (!detail?.type || detail.type === 'call:noop') return;
       const p = detail.payload || {};
+      if (typeof p.sigId === 'string' && p.sigId) {
+        if (seenCallSigIdsRef.current.has(p.sigId)) return;
+        seenCallSigIdsRef.current.add(p.sigId);
+        if (seenCallSigIdsRef.current.size > 400) {
+          const oldest = seenCallSigIdsRef.current.values().next().value;
+          if (oldest) seenCallSigIdsRef.current.delete(oldest);
+        }
+      }
       const cur = callRef.current;
 
       switch (detail.type) {
         case 'call:invite': {
           if (cur && cur.phase !== 'IDLE' && cur.phase !== 'ENDED') {
-            sendWsMessage({
-              type: 'call:reject',
-              payload: { callId: p.callId, targetTraderId: p.fromTraderId, reason: 'busy' },
+            if (cur.callId === p.callId) return; // Ignore duplicate invite for the same call
+            void sendCallSignal('call:reject', {
+              callId: p.callId,
+              targetTraderId: p.fromTraderId,
+              reason: 'busy',
             });
             return;
           }
@@ -974,13 +1017,10 @@ export default function DirectCallOverlay({ currentUserId, sendWsMessage }: Dire
                 offerToReceiveVideo: cur.mode === 'VIDEO',
               });
               await pc.setLocalDescription(offer);
-              sendWsMessage({
-                type: 'call:rtc_offer',
-                payload: {
-                  callId: cur.callId,
-                  targetTraderId: cur.peer.traderId,
-                  sdp: pc.localDescription || offer,
-                },
+              void sendCallSignal('call:rtc_offer', {
+                callId: cur.callId,
+                targetTraderId: cur.peer.traderId,
+                sdp: pc.localDescription || offer,
               });
               // Resend offer automatically if the callee hasn't returned an SDP answer yet
               for (const delayMs of [2500, 5500]) {
@@ -995,13 +1035,10 @@ export default function DirectCallOverlay({ currentUserId, sendWsMessage }: Dire
                     !pc.remoteDescription &&
                     pc.localDescription
                   ) {
-                    sendWsMessage({
-                      type: 'call:rtc_offer',
-                      payload: {
-                        callId: cur.callId,
-                        targetTraderId: cur.peer.traderId,
-                        sdp: pc.localDescription,
-                      },
+                    void sendCallSignal('call:rtc_offer', {
+                      callId: cur.callId,
+                      targetTraderId: cur.peer.traderId,
+                      sdp: pc.localDescription,
                     });
                   }
                 }, delayMs);
@@ -1041,13 +1078,10 @@ export default function DirectCallOverlay({ currentUserId, sendWsMessage }: Dire
               await flushIce(pc);
               const answer = await pc.createAnswer();
               await pc.setLocalDescription(answer);
-              sendWsMessage({
-                type: 'call:rtc_answer',
-                payload: {
-                  callId: cur.callId,
-                  targetTraderId: cur.peer.traderId,
-                  sdp: pc.localDescription || answer,
-                },
+              void sendCallSignal('call:rtc_answer', {
+                callId: cur.callId,
+                targetTraderId: cur.peer.traderId,
+                sdp: pc.localDescription || answer,
               });
             } catch {
               // ignore duplicate/stale offer race
@@ -1086,10 +1120,43 @@ export default function DirectCallOverlay({ currentUserId, sendWsMessage }: Dire
     };
 
     window.addEventListener('ah-direct-call-ws', onWsEvent as EventListener);
+    // Adaptive HTTP mailbox poller so incoming calls & WebRTC offers still arrive if WS blips on PC/mobile
+    let active = true;
+    let timer = 0;
+    const poll = async () => {
+      if (!active || !currentUserId) return;
+      try {
+        const res = await apiFetch<{ signals?: Array<{ sigId?: string; type: string; payload: Record<string, unknown> }> }>(
+          '/api/direct-call/signals'
+        );
+        if (active && Array.isArray(res?.signals)) {
+          for (const pkt of res.signals) {
+            if (pkt?.type && pkt?.payload) {
+              window.dispatchEvent(
+                new CustomEvent('ah-direct-call-ws', {
+                  detail: { type: pkt.type, payload: { ...pkt.payload, sigId: pkt.sigId || pkt.payload.sigId } },
+                })
+              );
+            }
+          }
+        }
+      } catch {
+        // ignore transient poll failure
+      } finally {
+        if (active) {
+          const phase = callRef.current?.phase;
+          const delayMs = phase === 'OUTGOING' || phase === 'INCOMING' || phase === 'CONNECTING' ? 900 : 2500;
+          timer = window.setTimeout(() => void poll(), delayMs);
+        }
+      }
+    };
+    timer = window.setTimeout(() => void poll(), 1200);
     return () => {
+      active = false;
+      window.clearTimeout(timer);
       window.removeEventListener('ah-direct-call-ws', onWsEvent as EventListener);
     };
-  }, [finishCallWithNotice, sendWsMessage]);
+  }, [currentUserId, finishCallWithNotice, sendCallSignal]);
 
   useEffect(() => {
     return () => {

@@ -1473,6 +1473,8 @@ function RingtoneAndPushSettingsCard() {
   const [testingMic, setTestingMic] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
   const [micError, setMicError] = useState('');
+  const [activeMicLabel, setActiveMicLabel] = useState('');
+  const [micHardwareMuted, setMicHardwareMuted] = useState(false);
   const micStreamRef = React.useRef<MediaStream | null>(null);
   const micCtxRef = React.useRef<AudioContext | null>(null);
   const micTimerRef = React.useRef<number | null>(null);
@@ -1505,6 +1507,8 @@ function RingtoneAndPushSettingsCard() {
     }
     setTestingMic(false);
     setMicLevel(0);
+    setActiveMicLabel('');
+    setMicHardwareMuted(false);
   }, []);
 
   const startMicTest = async () => {
@@ -1518,10 +1522,31 @@ function RingtoneAndPushSettingsCard() {
       return;
     }
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: prefs.preferredMicDeviceId ? { deviceId: { ideal: prefs.preferredMicDeviceId } } : true,
-      });
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: prefs.preferredMicDeviceId
+            ? { deviceId: { ideal: prefs.preferredMicDeviceId }, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+            : { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        });
+      } catch (firstErr) {
+        const firstName = firstErr instanceof Error ? firstErr.name : '';
+        if (firstName === 'NotAllowedError' || firstName === 'PermissionDeniedError' || firstName === 'SecurityError') {
+          throw firstErr;
+        }
+        // Fallback to raw system default microphone if saved PC device ID is stale or overconstrained
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      }
+      const track = stream.getAudioTracks()[0];
+      if (!track || track.readyState !== 'live') {
+        stream.getTracks().forEach((t) => { try { t.stop(); } catch { /* ignore */ } });
+        throw Object.assign(new Error('No live microphone track returned.'), { name: 'NotFoundError' });
+      }
       micStreamRef.current = stream;
+      setActiveMicLabel(track.label || 'System Default Microphone');
+      setMicHardwareMuted(Boolean(track.muted));
+      track.onmute = () => setMicHardwareMuted(true);
+      track.onunmute = () => setMicHardwareMuted(false);
       void loadAudioDevices();
       const AudioCtx =
         window.AudioContext ||
@@ -1533,25 +1558,42 @@ function RingtoneAndPushSettingsCard() {
       }
       const ctx = new AudioCtx();
       micCtxRef.current = ctx;
-      if (ctx.state === 'suspended') await ctx.resume();
+      if (ctx.state === 'suspended') {
+        await ctx.resume().catch(() => undefined);
+      }
       const src = ctx.createMediaStreamSource(stream);
       const analyser = ctx.createAnalyser();
-      analyser.fftSize = 128;
+      analyser.fftSize = 512;
+      analyser.smoothingTimeConstant = 0.65;
       src.connect(analyser);
-      const data = new Uint8Array(analyser.frequencyBinCount);
+      const timeData = new Uint8Array(analyser.fftSize);
       setTestingMic(true);
       micTimerRef.current = window.setInterval(() => {
-        analyser.getByteFrequencyData(data);
-        let sum = 0;
-        for (let i = 0; i < data.length; i += 1) sum += data[i];
-        setMicLevel(Math.min(100, Math.round((sum / Math.max(1, data.length) / 255) * 180)));
-      }, 80);
+        if (ctx.state === 'suspended') {
+          void ctx.resume().catch(() => undefined);
+        }
+        analyser.getByteTimeDomainData(timeData);
+        let sumSq = 0;
+        let peak = 0;
+        for (let i = 0; i < timeData.length; i += 1) {
+          const sample = (timeData[i] - 128) / 128;
+          const abs = Math.abs(sample);
+          if (abs > peak) peak = abs;
+          sumSq += sample * sample;
+        }
+        const rms = Math.sqrt(sumSq / Math.max(1, timeData.length));
+        const blended = Math.max(rms * 3.4, peak * 1.15);
+        setMicLevel(Math.min(100, Math.round(blended * 100)));
+        setMicHardwareMuted(Boolean(track.muted));
+      }, 60);
     } catch (err) {
       const name = err instanceof Error ? err.name : '';
       if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
-        setMicError('Microphone permission denied. Browser lock icon se Allow karein.');
+        setMicError('Microphone permission denied. Browser address bar lock icon se Microphone Allow karein.');
       } else if (name === 'NotFoundError') {
-        setMicError('Koi microphone device nahi mila. Headset connect karein.');
+        setMicError('PC mein koi microphone device nahi mila. Headset ya mic connect karein.');
+      } else if (name === 'NotReadableError' || name === 'TrackStartError') {
+        setMicError('Microphone kisi aur app (WhatsApp/Zoom/Discord/OBS) ne lock kiya hua hai. Woh app band karke retry karein.');
       } else {
         setMicError(err instanceof Error ? err.message : 'Microphone test failed.');
       }
@@ -1764,8 +1806,15 @@ function RingtoneAndPushSettingsCard() {
               />
             </div>
             <div className="text-[10px] font-mono text-[#A6A6A6]">
-              {testingMic ? `Speak to test mic — live level ${micLevel}%` : 'Tap Test Microphone to verify input level'}
+              {testingMic
+                ? `Active: ${activeMicLabel || 'Default Mic'} — live level ${micLevel}%`
+                : 'Tap Test Microphone to verify input level'}
             </div>
+            {testingMic && micHardwareMuted && (
+              <div className="text-[10px] font-mono text-[#F5D76E]">
+                Mic Windows/Headset par muted hai ya koi signal nahi aa raha — PC Sound Settings mein input volume check karein.
+              </div>
+            )}
           </div>
         </div>
         {micError && (

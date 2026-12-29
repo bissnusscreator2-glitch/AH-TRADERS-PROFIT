@@ -5152,7 +5152,77 @@ app.post('/api/meeting/leave', requireSession, (req: AuthedRequest, res) => {
     broadcastWs({ type: 'meeting:state', payload: resLeave.state });
     broadcastWs({ type: 'meeting:slots', payload: resLeave.slots });
   }
+  meetingSignalMailbox.delete(traderId);
   res.json({ ok: true, ended: resLeave.ended, meeting: resLeave.state, slots: resLeave.slots });
+});
+
+app.post('/api/meeting/signal', requireSession, (req: AuthedRequest, res) => {
+  const senderId = req.session!.sub;
+  const type = typeof req.body?.type === 'string' ? req.body.type.trim() : '';
+  const payload = (req.body?.payload && typeof req.body.payload === 'object'
+    ? req.body.payload
+    : {}) as Record<string, unknown>;
+  if (
+    type !== 'meeting:rtc_offer' &&
+    type !== 'meeting:rtc_answer' &&
+    type !== 'meeting:rtc_ice' &&
+    type !== 'meeting:rtc_reoffer_request'
+  ) {
+    res.status(400).json({ error: 'Unsupported signaling packet type.' });
+    return;
+  }
+  const relayed = relayMeetingSignal(senderId, type, payload);
+  if (!relayed.ok) {
+    res.status(relayed.statusCode).json({ ok: false, reason: relayed.reason });
+    return;
+  }
+  res.json({ ok: true, sigId: relayed.sigId, wsDelivered: relayed.wsDelivered });
+});
+
+app.get('/api/meeting/signals', requireSession, (req: AuthedRequest, res) => {
+  const viewerId = req.session!.sub;
+  const now = Date.now();
+  const list = meetingSignalMailbox.get(viewerId) || [];
+  meetingSignalMailbox.delete(viewerId);
+  const fresh = list.filter((p) => now - p.createdAtMs < 60_000);
+  res.json({ ok: true, signals: fresh.map(({ sigId, type, payload }) => ({ sigId, type, payload })) });
+});
+
+app.post('/api/direct-call/signal', requireSession, (req: AuthedRequest, res) => {
+  const senderId = req.session!.sub;
+  const senderDisplayName = req.session!.displayName || 'Trader';
+  const type = typeof req.body?.type === 'string' ? req.body.type.trim() : '';
+  const payload = (req.body?.payload && typeof req.body.payload === 'object'
+    ? req.body.payload
+    : {}) as Record<string, unknown>;
+  if (
+    type !== 'call:invite' &&
+    type !== 'call:accept' &&
+    type !== 'call:reject' &&
+    type !== 'call:cancel' &&
+    type !== 'call:end' &&
+    type !== 'call:rtc_offer' &&
+    type !== 'call:rtc_answer' &&
+    type !== 'call:rtc_ice'
+  ) {
+    res.status(400).json({ error: 'Unsupported direct call signal type.' });
+    return;
+  }
+  const result = relayDirectCallSignal(senderId, senderDisplayName, type, payload);
+  if (!result.ok) {
+    res.status(result.statusCode).json({ ok: false, reason: result.reason, busy: result.reason === 'busy' });
+    return;
+  }
+  res.json({ ok: true, sigId: result.sigId, wsDelivered: result.wsDelivered });
+});
+
+app.get('/api/direct-call/signals', requireSession, (req: AuthedRequest, res) => {
+  const viewerId = req.session!.sub;
+  const now = Date.now();
+  const list = directCallMailbox.get(viewerId) || [];
+  directCallMailbox.delete(viewerId);
+  const fresh = list.filter((p) => now - p.createdAtMs < 60_000);
+  res.json({ ok: true, signals: fresh.map(({ sigId, type, payload }) => ({ sigId, type, payload })) });
 });
 
 app.post('/api/meeting/end', requireSession, (req: AuthedRequest, res) => {
@@ -6124,13 +6194,94 @@ function broadcastCandleToSubscribers(update: LiveCandleUpdate): void {
 }
 
 let lastPaperTickBroadcastMs = 0;
-function sendWsToTrader(traderId: string, event: unknown): void {
+function sendWsToTrader(traderId: string, event: unknown): number {
   const msg = JSON.stringify(event);
+  let sent = 0;
   for (const [client, sess] of wsClients) {
     if (sess.sub === traderId && client.readyState === WebSocket.OPEN) {
       safeWsSend(client, msg);
+      sent += 1;
     }
   }
+  return sent;
+}
+
+const meetingSignalMailbox = new Map<
+  string,
+  Array<{ sigId: string; type: string; payload: Record<string, unknown>; createdAtMs: number }>
+>();
+
+function relayMeetingSignal(
+  senderId: string,
+  type: 'meeting:rtc_offer' | 'meeting:rtc_answer' | 'meeting:rtc_ice' | 'meeting:rtc_reoffer_request',
+  rawPayload: Record<string, unknown>
+): { ok: boolean; statusCode: number; reason?: string; sigId?: string; wsDelivered?: number; slotType?: MeetingType; targetTraderId?: string } {
+  const targetTraderId =
+    typeof rawPayload?.targetTraderId === 'string' ? rawPayload.targetTraderId.trim().slice(0, 128) : '';
+  const slotType = rawPayload?.meetingType ? normalizeMeetingType(rawPayload.meetingType) : undefined;
+  if (!targetTraderId || !isParticipantInMeeting(senderId, slotType)) {
+    return { ok: false, statusCode: 403, reason: 'sender_not_in_meeting', slotType, targetTraderId };
+  }
+  if (!isParticipantInMeeting(targetTraderId, slotType)) {
+    return { ok: false, statusCode: 404, reason: 'peer_unavailable', slotType, targetTraderId };
+  }
+
+  const sigId = `sig_${Date.now()}_${crypto.randomBytes(5).toString('hex')}`;
+  const safePayload: Record<string, unknown> = {
+    sigId,
+    targetTraderId,
+    fromTraderId: senderId,
+    ...(slotType ? { meetingType: slotType } : {}),
+  };
+
+  if (type === 'meeting:rtc_offer' || type === 'meeting:rtc_answer') {
+    const sdpRaw = rawPayload?.sdp as unknown;
+    if (sdpRaw && typeof sdpRaw === 'object') {
+      const sdpObj = sdpRaw as Record<string, unknown>;
+      if (typeof sdpObj.type === 'string' && typeof sdpObj.sdp === 'string') {
+        safePayload.sdp = {
+          type: sdpObj.type.slice(0, 32),
+          sdp: sdpObj.sdp.slice(0, 65_536),
+        };
+      } else {
+        return { ok: false, statusCode: 400, reason: 'invalid_sdp' };
+      }
+    } else if (typeof sdpRaw === 'string') {
+      safePayload.sdp = {
+        type: type === 'meeting:rtc_offer' ? 'offer' : 'answer',
+        sdp: sdpRaw.slice(0, 65_536),
+      };
+    } else {
+      return { ok: false, statusCode: 400, reason: 'missing_sdp' };
+    }
+    if (typeof rawPayload?.iceRestart === 'boolean') {
+      safePayload.iceRestart = rawPayload.iceRestart;
+    }
+  } else if (type === 'meeting:rtc_ice') {
+    const candRaw = rawPayload?.candidate as unknown;
+    if (candRaw && typeof candRaw === 'object') {
+      const cand = candRaw as Record<string, unknown>;
+      safePayload.candidate = {
+        candidate: typeof cand.candidate === 'string' ? cand.candidate.slice(0, 2048) : '',
+        sdpMid: typeof cand.sdpMid === 'string' || cand.sdpMid === null ? cand.sdpMid : undefined,
+        sdpMLineIndex: typeof cand.sdpMLineIndex === 'number' || cand.sdpMLineIndex === null ? cand.sdpMLineIndex : undefined,
+        usernameFragment: typeof cand.usernameFragment === 'string' ? cand.usernameFragment.slice(0, 256) : undefined,
+      };
+    } else {
+      return { ok: false, statusCode: 400, reason: 'invalid_ice' };
+    }
+  }
+
+  const now = Date.now();
+  const prev = (meetingSignalMailbox.get(targetTraderId) || []).filter((p) => now - p.createdAtMs < 60_000);
+  prev.push({ sigId, type, payload: safePayload, createdAtMs: now });
+  meetingSignalMailbox.set(targetTraderId, prev.slice(-100));
+
+  const wsDelivered = sendWsToTrader(targetTraderId, {
+    type,
+    payload: safePayload,
+  });
+  return { ok: true, statusCode: 200, sigId, wsDelivered, slotType, targetTraderId };
 }
 
 const meetingDisconnectGraceTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -6259,10 +6410,187 @@ function clearDirectCallEntry(callId: string) {
 }
 
 function isTraderInDirectCall(traderId: string): boolean {
-  for (const c of activeDirectCalls.values()) {
+  const now = Date.now();
+  for (const [id, c] of activeDirectCalls.entries()) {
+    // Auto-expire stuck ringing (>55s) or abandoned connected (>2h) entries so users are never permanently busy
+    if ((c.status === 'RINGING' && now - c.createdAtMs > 55_000) || now - c.createdAtMs > 2 * 3600_000) {
+      clearDirectCallEntry(id);
+      continue;
+    }
     if (c.callerId === traderId || c.calleeId === traderId) return true;
   }
   return false;
+}
+
+const directCallMailbox = new Map<
+  string,
+  Array<{ sigId: string; type: string; payload: Record<string, unknown>; createdAtMs: number }>
+>();
+
+function enqueueDirectCallSignal(targetTraderId: string, type: string, payload: Record<string, unknown>): string {
+  const sigId = `csig_${Date.now()}_${crypto.randomBytes(5).toString('hex')}`;
+  const enriched = { ...payload, sigId };
+  const now = Date.now();
+  const prev = (directCallMailbox.get(targetTraderId) || []).filter((p) => now - p.createdAtMs < 60_000);
+  prev.push({ sigId, type, payload: enriched, createdAtMs: now });
+  directCallMailbox.set(targetTraderId, prev.slice(-80));
+  return sigId;
+}
+
+function deliverDirectCallPacket(targetTraderId: string, type: string, payload: Record<string, unknown>): { sigId: string; wsDelivered: number } {
+  const sigId = enqueueDirectCallSignal(targetTraderId, type, payload);
+  const wsDelivered = sendWsToTrader(targetTraderId, { type, payload: { ...payload, sigId } });
+  return { sigId, wsDelivered };
+}
+
+function relayDirectCallSignal(
+  senderId: string,
+  senderDisplayName: string,
+  type:
+    | 'call:invite'
+    | 'call:accept'
+    | 'call:reject'
+    | 'call:cancel'
+    | 'call:end'
+    | 'call:rtc_offer'
+    | 'call:rtc_answer'
+    | 'call:rtc_ice',
+  rawPayload: Record<string, unknown>
+): { ok: boolean; statusCode: number; reason?: string; sigId?: string; wsDelivered?: number } {
+  const callId = typeof rawPayload?.callId === 'string' ? rawPayload.callId.trim().slice(0, 96) : '';
+  const targetTraderId =
+    typeof rawPayload?.targetTraderId === 'string' ? rawPayload.targetTraderId.trim().slice(0, 128) : '';
+
+  if (type === 'call:invite') {
+    const mode: 'VOICE' | 'VIDEO' = rawPayload?.mode === 'VIDEO' ? 'VIDEO' : 'VOICE';
+    if (!callId || !targetTraderId || targetTraderId === senderId) {
+      return { ok: false, statusCode: 400, reason: 'invalid_invite' };
+    }
+    // Idempotent duplicate invite (from dual WS+HTTP send) for the same active callId
+    const existingSame = activeDirectCalls.get(callId);
+    if (existingSame && existingSame.callerId === senderId && existingSame.calleeId === targetTraderId) {
+      return { ok: true, statusCode: 200, wsDelivered: sendWsToTrader(targetTraderId, { type: 'call:noop', payload: {} }) };
+    }
+    // Clear any stale call entry owned by the caller before dialing a fresh call
+    for (const [id, c] of activeDirectCalls.entries()) {
+      if (c.callerId === senderId && id !== callId) {
+        clearDirectCallEntry(id);
+      }
+    }
+    if (isTraderInDirectCall(targetTraderId)) {
+      return { ok: false, statusCode: 409, reason: 'busy' };
+    }
+    const callerProfile = getUserProfile(senderId);
+    const timer = setTimeout(() => {
+      const cur = activeDirectCalls.get(callId);
+      if (cur && cur.status === 'RINGING') {
+        clearDirectCallEntry(callId);
+        deliverDirectCallPacket(cur.callerId, 'call:cancel', { callId, reason: 'timeout' });
+        deliverDirectCallPacket(cur.calleeId, 'call:cancel', { callId, reason: 'timeout' });
+      }
+    }, 50_000);
+    activeDirectCalls.set(callId, {
+      callId,
+      callerId: senderId,
+      calleeId: targetTraderId,
+      mode,
+      status: 'RINGING',
+      createdAtMs: Date.now(),
+      timer,
+    });
+    const callerName = callerProfile.displayName || senderDisplayName || 'Trader';
+    const { sigId, wsDelivered } = deliverDirectCallPacket(targetTraderId, 'call:invite', {
+      callId,
+      mode,
+      fromTraderId: senderId,
+      fromDisplayName: callerName,
+      fromAhUid: callerProfile.ahUid || '',
+      fromAvatarUrl: callerProfile.avatarUrl || '',
+    });
+    void sendPushToTrader(targetTraderId, 'calls', {
+      title: `Incoming ${mode === 'VIDEO' ? 'Video' : 'Voice'} Call`,
+      body: `${callerName} is calling you on AH TRADING`,
+      tag: `call-${callId}`,
+      url: '/?tab=chat',
+      requireInteraction: true,
+      callId,
+      callerId: senderId,
+      callerName,
+      callMode: mode,
+    });
+    return { ok: true, statusCode: 200, sigId, wsDelivered };
+  }
+
+  if (type === 'call:accept' || type === 'call:reject' || type === 'call:cancel' || type === 'call:end') {
+    const entry = activeDirectCalls.get(callId);
+    if (entry) {
+      if (entry.callerId !== senderId && entry.calleeId !== senderId) {
+        return { ok: false, statusCode: 403, reason: 'forbidden' };
+      }
+      const peerId = entry.callerId === senderId ? entry.calleeId : entry.callerId;
+      if (type === 'call:accept') {
+        if (entry.timer) {
+          clearTimeout(entry.timer);
+          entry.timer = undefined;
+        }
+        entry.status = 'CONNECTED';
+      } else {
+        clearDirectCallEntry(callId);
+      }
+      const { sigId, wsDelivered } = deliverDirectCallPacket(peerId, type, {
+        callId,
+        fromTraderId: senderId,
+        mode: rawPayload?.mode === 'VIDEO' ? 'VIDEO' : entry.mode,
+        reason: typeof rawPayload?.reason === 'string' ? rawPayload.reason.slice(0, 64) : undefined,
+      });
+      return { ok: true, statusCode: 200, sigId, wsDelivered };
+    }
+    if (targetTraderId) {
+      const { sigId, wsDelivered } = deliverDirectCallPacket(targetTraderId, type, {
+        callId,
+        fromTraderId: senderId,
+        reason: typeof rawPayload?.reason === 'string' ? rawPayload.reason.slice(0, 64) : undefined,
+      });
+      return { ok: true, statusCode: 200, sigId, wsDelivered };
+    }
+    return { ok: false, statusCode: 404, reason: 'call_not_found' };
+  }
+
+  // call:rtc_offer | call:rtc_answer | call:rtc_ice
+  const entry = activeDirectCalls.get(callId);
+  if (!entry || (entry.callerId !== senderId && entry.calleeId !== senderId)) {
+    return { ok: false, statusCode: 404, reason: 'call_not_found' };
+  }
+  const peerId = entry.callerId === senderId ? entry.calleeId : entry.callerId;
+  const safePayload: Record<string, unknown> = {
+    callId,
+    fromTraderId: senderId,
+  };
+  if (type === 'call:rtc_offer' || type === 'call:rtc_answer') {
+    const sdpRaw = rawPayload?.sdp as Record<string, unknown> | undefined;
+    if (sdpRaw && typeof sdpRaw.type === 'string' && typeof sdpRaw.sdp === 'string') {
+      safePayload.sdp = {
+        type: sdpRaw.type.slice(0, 32),
+        sdp: sdpRaw.sdp.slice(0, 65_536),
+      };
+    } else {
+      return { ok: false, statusCode: 400, reason: 'invalid_sdp' };
+    }
+  } else {
+    const cand = rawPayload?.candidate as Record<string, unknown> | undefined;
+    if (!cand || typeof cand.candidate !== 'string') {
+      return { ok: false, statusCode: 400, reason: 'invalid_ice' };
+    }
+    safePayload.candidate = {
+      candidate: cand.candidate.slice(0, 2048),
+      sdpMid: typeof cand.sdpMid === 'string' || cand.sdpMid === null ? cand.sdpMid : undefined,
+      sdpMLineIndex:
+        typeof cand.sdpMLineIndex === 'number' || cand.sdpMLineIndex === null ? cand.sdpMLineIndex : undefined,
+      usernameFragment: typeof cand.usernameFragment === 'string' ? cand.usernameFragment.slice(0, 256) : undefined,
+    };
+  }
+  const { sigId, wsDelivered } = deliverDirectCallPacket(peerId, type, safePayload);
+  return { ok: true, statusCode: 200, sigId, wsDelivered };
 }
 
 wss.on('connection', (ws, req) => {
@@ -6529,200 +6857,54 @@ wss.on('connection', (ws, req) => {
         data.type === 'meeting:rtc_ice' ||
         data.type === 'meeting:rtc_reoffer_request'
       ) {
-        const targetTraderId = typeof data.payload?.targetTraderId === 'string' ? data.payload.targetTraderId.trim().slice(0, 128) : '';
-        const slotType = data.payload?.meetingType ? normalizeMeetingType(data.payload.meetingType) : undefined;
-        if (!targetTraderId || !isParticipantInMeeting(curSession.sub, slotType)) {
-          return;
-        }
-        if (!isParticipantInMeeting(targetTraderId, slotType)) {
+        const relayed = relayMeetingSignal(
+          curSession.sub,
+          data.type,
+          (data.payload || {}) as Record<string, unknown>
+        );
+        if (!relayed.ok && relayed.reason === 'peer_unavailable') {
           if (data.type === 'meeting:rtc_offer' || data.type === 'meeting:rtc_reoffer_request') {
             safeWsSend(
               ws,
               JSON.stringify({
                 type: 'meeting:rtc_peer_unavailable',
                 payload: {
-                  targetTraderId,
-                  ...(slotType ? { meetingType: slotType } : {}),
+                  targetTraderId: relayed.targetTraderId,
+                  ...(relayed.slotType ? { meetingType: relayed.slotType } : {}),
                 },
               })
             );
           }
-          return;
         }
-        const safePayload: Record<string, unknown> = {
-          targetTraderId,
-          fromTraderId: curSession.sub,
-          ...(slotType ? { meetingType: slotType } : {}),
-        };
-        if (data.type === 'meeting:rtc_offer' || data.type === 'meeting:rtc_answer') {
-          const sdpRaw = data.payload?.sdp as unknown;
-          if (sdpRaw && typeof sdpRaw === 'object') {
-            const sdpObj = sdpRaw as Record<string, unknown>;
-            if (typeof sdpObj.type === 'string' && typeof sdpObj.sdp === 'string') {
-              safePayload.sdp = {
-                type: sdpObj.type.slice(0, 32),
-                sdp: sdpObj.sdp.slice(0, 65_536),
-              };
-            } else {
-              return;
-            }
-          } else if (typeof sdpRaw === 'string') {
-            safePayload.sdp = sdpRaw.slice(0, 65_536);
-          } else {
-            return;
-          }
-          if (typeof data.payload?.iceRestart === 'boolean') {
-            safePayload.iceRestart = data.payload.iceRestart;
-          }
-        } else if (data.type === 'meeting:rtc_ice') {
-          const candRaw = data.payload?.candidate as unknown;
-          if (candRaw && typeof candRaw === 'object') {
-            const cand = candRaw as Record<string, unknown>;
-            safePayload.candidate = {
-              candidate: typeof cand.candidate === 'string' ? cand.candidate.slice(0, 2048) : '',
-              sdpMid: typeof cand.sdpMid === 'string' || cand.sdpMid === null ? cand.sdpMid : undefined,
-              sdpMLineIndex: typeof cand.sdpMLineIndex === 'number' || cand.sdpMLineIndex === null ? cand.sdpMLineIndex : undefined,
-              usernameFragment: typeof cand.usernameFragment === 'string' ? cand.usernameFragment.slice(0, 256) : undefined,
-            };
-          } else {
-            return;
-          }
-        }
-        sendWsToTrader(targetTraderId, {
-          type: data.type,
-          payload: safePayload,
-        });
-      } else if (data.type === 'call:invite') {
-        const callId = typeof data.payload?.callId === 'string' ? data.payload.callId.trim().slice(0, 96) : '';
-        const targetTraderId =
-          typeof data.payload?.targetTraderId === 'string' ? data.payload.targetTraderId.trim().slice(0, 128) : '';
-        const mode: 'VOICE' | 'VIDEO' = data.payload?.mode === 'VIDEO' ? 'VIDEO' : 'VOICE';
-        if (!callId || !targetTraderId || targetTraderId === curSession.sub) return;
-        if (isTraderInDirectCall(targetTraderId)) {
-          safeWsSend(
-            ws,
-            JSON.stringify({ type: 'call:busy', payload: { callId, targetTraderId } })
-          );
-          return;
-        }
-        const callerProfile = getUserProfile(curSession.sub);
-        const timer = setTimeout(() => {
-          const cur = activeDirectCalls.get(callId);
-          if (cur && cur.status === 'RINGING') {
-            clearDirectCallEntry(callId);
-            sendWsToTrader(cur.callerId, { type: 'call:cancel', payload: { callId, reason: 'timeout' } });
-            sendWsToTrader(cur.calleeId, { type: 'call:cancel', payload: { callId, reason: 'timeout' } });
-          }
-        }, 45_000);
-        activeDirectCalls.set(callId, {
-          callId,
-          callerId: curSession.sub,
-          calleeId: targetTraderId,
-          mode,
-          status: 'RINGING',
-          createdAtMs: Date.now(),
-          timer,
-        });
-        const callerName = callerProfile.displayName || curSession.displayName || 'Trader';
-        sendWsToTrader(targetTraderId, {
-          type: 'call:invite',
-          payload: {
-            callId,
-            mode,
-            fromTraderId: curSession.sub,
-            fromDisplayName: callerName,
-            fromAhUid: callerProfile.ahUid || '',
-            fromAvatarUrl: callerProfile.avatarUrl || '',
-          },
-        });
-        void sendPushToTrader(targetTraderId, 'calls', {
-          title: `Incoming ${mode === 'VIDEO' ? 'Video' : 'Voice'} Call`,
-          body: `${callerName} is calling you on AH TRADING`,
-          tag: `call-${callId}`,
-          url: '/?tab=chat',
-          requireInteraction: true,
-          callId,
-          callerId: curSession.sub,
-          callerName,
-          callMode: mode,
-        });
       } else if (
+        data.type === 'call:invite' ||
         data.type === 'call:accept' ||
         data.type === 'call:reject' ||
         data.type === 'call:cancel' ||
-        data.type === 'call:end'
-      ) {
-        const callId = typeof data.payload?.callId === 'string' ? data.payload.callId.trim().slice(0, 96) : '';
-        const targetTraderId =
-          typeof data.payload?.targetTraderId === 'string' ? data.payload.targetTraderId.trim().slice(0, 128) : '';
-        const entry = activeDirectCalls.get(callId);
-        if (entry) {
-          if (entry.callerId !== curSession.sub && entry.calleeId !== curSession.sub) return;
-          const peerId = entry.callerId === curSession.sub ? entry.calleeId : entry.callerId;
-          if (data.type === 'call:accept') {
-            if (entry.timer) {
-              clearTimeout(entry.timer);
-              entry.timer = undefined;
-            }
-            entry.status = 'CONNECTED';
-          } else {
-            clearDirectCallEntry(callId);
-          }
-          sendWsToTrader(peerId, {
-            type: data.type,
-            payload: {
-              callId,
-              fromTraderId: curSession.sub,
-              mode: data.payload?.mode === 'VIDEO' ? 'VIDEO' : entry.mode,
-              reason: typeof data.payload?.reason === 'string' ? data.payload.reason.slice(0, 64) : undefined,
-            },
-          });
-        } else if (targetTraderId) {
-          sendWsToTrader(targetTraderId, {
-            type: data.type,
-            payload: {
-              callId,
-              fromTraderId: curSession.sub,
-              reason: typeof data.payload?.reason === 'string' ? data.payload.reason.slice(0, 64) : undefined,
-            },
-          });
-        }
-      } else if (
+        data.type === 'call:end' ||
         data.type === 'call:rtc_offer' ||
         data.type === 'call:rtc_answer' ||
         data.type === 'call:rtc_ice'
       ) {
-        const callId = typeof data.payload?.callId === 'string' ? data.payload.callId.trim().slice(0, 96) : '';
-        const entry = activeDirectCalls.get(callId);
-        if (!entry || (entry.callerId !== curSession.sub && entry.calleeId !== curSession.sub)) return;
-        const peerId = entry.callerId === curSession.sub ? entry.calleeId : entry.callerId;
-        const safePayload: Record<string, unknown> = {
-          callId,
-          fromTraderId: curSession.sub,
-        };
-        if (data.type === 'call:rtc_offer' || data.type === 'call:rtc_answer') {
-          const sdpRaw = data.payload?.sdp as Record<string, unknown> | undefined;
-          if (sdpRaw && typeof sdpRaw.type === 'string' && typeof sdpRaw.sdp === 'string') {
-            safePayload.sdp = {
-              type: sdpRaw.type.slice(0, 32),
-              sdp: sdpRaw.sdp.slice(0, 65_536),
-            };
-          } else {
-            return;
-          }
-        } else {
-          const cand = data.payload?.candidate as Record<string, unknown> | undefined;
-          if (!cand || typeof cand.candidate !== 'string') return;
-          safePayload.candidate = {
-            candidate: cand.candidate.slice(0, 2048),
-            sdpMid: typeof cand.sdpMid === 'string' || cand.sdpMid === null ? cand.sdpMid : undefined,
-            sdpMLineIndex:
-              typeof cand.sdpMLineIndex === 'number' || cand.sdpMLineIndex === null ? cand.sdpMLineIndex : undefined,
-            usernameFragment:
-              typeof cand.usernameFragment === 'string' ? cand.usernameFragment.slice(0, 256) : undefined,
-          };
+        const res = relayDirectCallSignal(
+          curSession.sub,
+          curSession.displayName || 'Trader',
+          data.type,
+          (data.payload || {}) as Record<string, unknown>
+        );
+        if (!res.ok && res.reason === 'busy' && data.type === 'call:invite') {
+          safeWsSend(
+            ws,
+            JSON.stringify({
+              type: 'call:busy',
+              payload: {
+                callId: typeof data.payload?.callId === 'string' ? data.payload.callId.trim().slice(0, 96) : '',
+                targetTraderId:
+                  typeof data.payload?.targetTraderId === 'string' ? data.payload.targetTraderId.trim().slice(0, 128) : '',
+              },
+            })
+          );
         }
-        sendWsToTrader(peerId, { type: data.type, payload: safePayload });
       }
     } catch {
       // ignore malformed frames

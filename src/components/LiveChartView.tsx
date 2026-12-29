@@ -6550,11 +6550,13 @@ export default function LiveChartView({
             >
               BUY
             </button>
-            <CombinedBuySellButton
-              open={onTapOpen}
-              onClick={() => setOnTapOpen((v) => !v)}
-              size="sm"
-            />
+            <div className="sm:hidden">
+              <CombinedBuySellButton
+                open={onTapOpen}
+                onClick={() => setOnTapOpen((v) => !v)}
+                size="sm"
+              />
+            </div>
           </div>
 
           {aiDrawings.length > 0 && (
