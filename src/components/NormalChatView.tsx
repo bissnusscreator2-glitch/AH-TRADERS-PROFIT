@@ -795,12 +795,16 @@ export default function NormalChatView({
     setErrorMsg('');
     try {
       const dataBase64 = await fileToBase64(file);
-      const isVideo = file.type.startsWith('video/') || /\.(mp4|mov|m4v|webm)$/i.test(file.name);
+      const isVideo =
+        !isVoice &&
+        !file.type.startsWith('audio/') &&
+        (file.type.startsWith('video/') ||
+          (/\.(mp4|mov|m4v|webm)$/i.test(file.name) && !/^voice[-_]/i.test(file.name)));
       const res = await apiFetch<{ attachment: NormalChatAttachment }>('/api/chat/upload', {
         method: 'POST',
         body: JSON.stringify({
           fileName: file.name,
-          mimeType: file.type,
+          mimeType: isVoice && (!file.type || file.type.startsWith('video/')) ? 'audio/webm' : file.type,
           kindHint: isVoice ? 'VOICE' : isVideo ? 'VIDEO' : undefined,
           dataBase64,
           durationSec,
@@ -1939,7 +1943,13 @@ export default function NormalChatView({
                         )}
 
                         {!m.deletedAt &&
-                          m.attachments?.map((att) => (
+                          m.attachments?.map((att) => {
+                            const isVoiceLike =
+                              att.kind === 'VOICE' ||
+                              String(att.mimeType || '').toLowerCase().startsWith('audio/') ||
+                              (att.kind === 'VIDEO' && /^voice[-_]/i.test(att.originalName || ''));
+                            const isRealVideo = att.kind === 'VIDEO' && !isVoiceLike;
+                            return (
                             <div key={att.id} className="pt-1 space-y-1">
                               {att.kind === 'IMAGE' && (
                                 <div className="relative group inline-block max-w-full">
@@ -1961,7 +1971,7 @@ export default function NormalChatView({
                                   </button>
                                 </div>
                               )}
-                              {att.kind === 'VIDEO' && (
+                              {isRealVideo && (
                                 <div className="space-y-1 max-w-full">
                                   <video
                                     src={att.privateUrl}
@@ -1984,7 +1994,7 @@ export default function NormalChatView({
                                   </div>
                                 </div>
                               )}
-                              {att.kind === 'VOICE' && (
+                              {isVoiceLike && (
                                 <VoiceMessagePlayer
                                   src={att.privateUrl}
                                   durationSec={att.durationSec}
@@ -2005,7 +2015,8 @@ export default function NormalChatView({
                                 </button>
                               )}
                             </div>
-                          ))}
+                            );
+                          })}
 
                         {!m.deletedAt && reactionEntries.length > 0 && (
                           <div className="flex flex-wrap gap-1 pt-0.5">

@@ -4981,7 +4981,7 @@ app.post('/api/admin/ai-providers/:id/test', requireAdminPermission('ai.manage')
 // GLOBAL SHARED VOICE + VIDEO MEETING ROOM ROUTES (ATOMIC MAX 2 SLOTS)
 // =========================================================================
 
-app.get('/api/meeting/status', requireSession, (req: AuthedRequest, res) => {
+app.get('/api/meeting/status', requireSession, async (req: AuthedRequest, res) => {
   const traderId = req.session!.sub;
   const member = findVipMemberByIdentity(traderId);
   const ahUid = getOrAssignAhUid(traderId);
@@ -5001,7 +5001,7 @@ app.get('/api/meeting/status', requireSession, (req: AuthedRequest, res) => {
     sfuStatus: getMeetingSfuStatus(),
     access,
     accessByType: { VOICE: voiceAccess, VIDEO: videoAccess },
-    iceConfig: getMeetingIceConfig(traderId),
+    iceConfig: await getDynamicMeetingIceConfig(traderId),
     serverTimeMs: Date.now(),
   });
 });
@@ -5080,7 +5080,7 @@ app.post('/api/meeting/diagnostics', requireSession, (req: AuthedRequest, res) =
   res.status(201).json({ ok: true, id: entry.id, turnConfigured });
 });
 
-app.post('/api/meeting/start', requireSession, (req: AuthedRequest, res) => {
+app.post('/api/meeting/start', requireSession, async (req: AuthedRequest, res) => {
   const traderId = req.session!.sub;
   const member = findVipMemberByIdentity(traderId);
   const profile = getUserProfile(traderId);
@@ -5114,10 +5114,10 @@ app.post('/api/meeting/start', requireSession, (req: AuthedRequest, res) => {
   broadcastWs({ type: 'meeting:state', payload: result.state });
   broadcastWs({ type: 'meeting:slots', payload: result.slots });
   broadcastWs({ type: 'vip:message', payload: vipMsg });
-  res.status(result.statusCode).json({ meeting: result.state, slots: result.slots, sfuStatus: getMeetingSfuStatus(), iceConfig: getMeetingIceConfig(traderId) });
+  res.status(result.statusCode).json({ meeting: result.state, slots: result.slots, sfuStatus: getMeetingSfuStatus(), iceConfig: await getDynamicMeetingIceConfig(traderId) });
 });
 
-app.post('/api/meeting/join', requireSession, (req: AuthedRequest, res) => {
+app.post('/api/meeting/join', requireSession, async (req: AuthedRequest, res) => {
   const traderId = req.session!.sub;
   const member = findVipMemberByIdentity(traderId);
   const profile = getUserProfile(traderId);
@@ -5141,7 +5141,7 @@ app.post('/api/meeting/join', requireSession, (req: AuthedRequest, res) => {
   }
   broadcastWs({ type: 'meeting:state', payload: result.state });
   broadcastWs({ type: 'meeting:slots', payload: result.slots });
-  res.json({ meeting: result.state, slots: result.slots, sfuStatus: getMeetingSfuStatus(), iceConfig: getMeetingIceConfig(traderId) });
+  res.json({ meeting: result.state, slots: result.slots, sfuStatus: getMeetingSfuStatus(), iceConfig: await getDynamicMeetingIceConfig(traderId) });
 });
 
 app.post('/api/meeting/leave', requireSession, (req: AuthedRequest, res) => {

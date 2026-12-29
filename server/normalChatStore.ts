@@ -846,7 +846,9 @@ export function appendNormalChatMessage(input: {
   conv.lastMessageAt = ts;
   conv.lastMessagePreview = msg.content
     ? msg.content.slice(0, 100)
-    : msg.attachments[0]?.kind === 'VOICE'
+    : msg.attachments[0]?.kind === 'VOICE' ||
+      String(msg.attachments[0]?.mimeType || '').toLowerCase().startsWith('audio/') ||
+      /^voice[-_]/i.test(msg.attachments[0]?.originalName || '')
     ? '🎤 Voice message'
     : msg.attachments[0]?.kind === 'IMAGE'
     ? '📷 Photo'

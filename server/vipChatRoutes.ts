@@ -435,7 +435,13 @@ export function registerVipChatAndUidControlRoutes(
       }
 
       const maxBytes = getVipMaxFileSizeMb() * 1024 * 1024;
-      const normalizedMime = file.mimetype.split(';')[0].trim().toLowerCase();
+      const rawMime = file.mimetype.split(';')[0].trim().toLowerCase();
+      const normalizedMime =
+        (rawMime === 'video/webm' && /^voice[-_]/i.test(file.originalname || ''))
+          ? 'audio/webm'
+          : rawMime === 'video/mp4' && /^voice[-_]/i.test(file.originalname || '')
+          ? 'audio/mp4'
+          : rawMime;
       const meta = VIP_ALLOWED_MIME[normalizedMime];
       if (!meta || file.size <= 0 || file.size > maxBytes || !verifyVipMediaMagicBytes(file.path, normalizedMime)) {
         try {

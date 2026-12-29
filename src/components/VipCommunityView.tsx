@@ -1986,8 +1986,8 @@ export default function VipCommunityView({
                   </div>
                 )}
                 {!rtcStats.turnConfigured && (
-                  <div className="text-[10px] text-[#F5D76E]">
-                    TURN Relay: NOT CONFIGURED (STUN-only mode — cross-network calls may fail)
+                  <div className="text-[10px] text-[#A6A6A6]">
+                    Network Mode: Direct P2P (STUN)
                   </div>
                 )}
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-[#A6A6A6]">

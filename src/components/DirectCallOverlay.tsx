@@ -982,6 +982,30 @@ export default function DirectCallOverlay({ currentUserId, sendWsMessage }: Dire
                   sdp: pc.localDescription || offer,
                 },
               });
+              // Resend offer automatically if the callee hasn't returned an SDP answer yet
+              for (const delayMs of [2500, 5500]) {
+                window.setTimeout(() => {
+                  const latest = callRef.current;
+                  if (
+                    latest &&
+                    latest.callId === cur.callId &&
+                    latest.phase === 'CONNECTING' &&
+                    pcRef.current === pc &&
+                    pc.signalingState === 'have-local-offer' &&
+                    !pc.remoteDescription &&
+                    pc.localDescription
+                  ) {
+                    sendWsMessage({
+                      type: 'call:rtc_offer',
+                      payload: {
+                        callId: cur.callId,
+                        targetTraderId: cur.peer.traderId,
+                        sdp: pc.localDescription,
+                      },
+                    });
+                  }
+                }, delayMs);
+              }
             } catch {
               finishCallWithNotice('Handshake failed');
             }

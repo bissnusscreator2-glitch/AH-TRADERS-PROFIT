@@ -82,10 +82,20 @@ function detectMagicMedia(
   hint?: { mimeType?: string; fileName?: string; kindHint?: string }
 ): { mime: string; ext: string; kind: NormalChatMediaKind } | null {
   if (buf.length < 12) return null;
+  const mimeLower = String(hint?.mimeType || '').toLowerCase();
+  const fileNameStr = String(hint?.fileName || '');
+  const kindUpper = String(hint?.kindHint || '').toUpperCase();
+  const isExplicitVoice =
+    kindUpper === 'VOICE' ||
+    kindUpper === 'AUDIO' ||
+    mimeLower.startsWith('audio/') ||
+    /^voice[-_]/i.test(fileNameStr) ||
+    /\.(ogg|opus|wav|mp3|m4a|aac|flac)$/i.test(fileNameStr);
   const isVideoHint =
-    hint?.kindHint === 'VIDEO' ||
-    String(hint?.mimeType || '').toLowerCase().startsWith('video/') ||
-    /\.(mp4|mov|m4v|webm)$/i.test(String(hint?.fileName || ''));
+    !isExplicitVoice &&
+    (kindUpper === 'VIDEO' ||
+      mimeLower.startsWith('video/') ||
+      /\.(mp4|mov|m4v|webm)$/i.test(fileNameStr));
 
   // PNG
   if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
@@ -1138,7 +1148,17 @@ export function registerNormalChatRoutes(app: Express, deps: NormalChatRoutesDep
       res.status(404).json({ error: 'Media file missing.' });
       return;
     }
-    res.setHeader('Content-Type', att.mimeType);
+    const isLegacyVoice =
+      att.kind === 'VOICE' ||
+      /^voice[-_]/i.test(att.originalName || '') ||
+      String(att.mimeType || '').toLowerCase().startsWith('audio/');
+    const servedMime =
+      isLegacyVoice && att.mimeType === 'video/webm'
+        ? 'audio/webm'
+        : isLegacyVoice && att.mimeType === 'video/mp4'
+        ? 'audio/mp4'
+        : att.mimeType;
+    res.setHeader('Content-Type', servedMime);
     res.setHeader('Cache-Control', 'private, max-age=3600');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     if (req.query.download === '1') {

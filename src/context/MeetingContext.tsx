@@ -377,6 +377,9 @@ export function MeetingProvider({
   const peerReofferTimersRef = useRef<Map<string, number>>(new Map());
   const peerDeadlineTimersRef = useRef<Map<string, number>>(new Map());
   const peerRetryCountRef = useRef<Map<string, number>>(new Map());
+  const lastOfferSentAtRef = useRef<Map<string, number>>(new Map());
+  const lastReofferReqAtRef = useRef<Map<string, number>>(new Map());
+  const peerUnavailableRetriesRef = useRef<Map<string, number>>(new Map());
   const statsPrevBytesRef = useRef<Map<string, { bytes: number; ts: number }>>(new Map());
   const remoteAudioTracksRef = useRef<Map<string, MediaStreamTrack>>(new Map());
   const remoteVideoTracksRef = useRef<Map<string, MediaStreamTrack>>(new Map());
@@ -547,6 +550,9 @@ export function MeetingProvider({
       makingOfferRef.current.delete(remoteTraderId);
       ignoreOfferRef.current.delete(remoteTraderId);
       pendingIceRef.current.delete(remoteTraderId);
+      lastOfferSentAtRef.current.delete(remoteTraderId);
+      lastReofferReqAtRef.current.delete(remoteTraderId);
+      peerUnavailableRetriesRef.current.delete(remoteTraderId);
       remoteAudioTracksRef.current.delete(remoteTraderId);
       remoteVideoTracksRef.current.delete(remoteTraderId);
       remoteVideoStreamsRef.current.delete(remoteTraderId);
@@ -621,6 +627,9 @@ export function MeetingProvider({
       peerReofferTimersRef.current.clear();
       peerDeadlineTimersRef.current.clear();
       peerRetryCountRef.current.clear();
+      lastOfferSentAtRef.current.clear();
+      lastReofferReqAtRef.current.clear();
+      peerUnavailableRetriesRef.current.clear();
       statsPrevBytesRef.current.clear();
       peerJoinedAtRef.current.clear();
       makingOfferRef.current.clear();
@@ -1257,7 +1266,7 @@ export function MeetingProvider({
       const existingDeadline = peerDeadlineTimersRef.current.get(remoteTraderId);
       if (existingDeadline !== undefined) window.clearTimeout(existingDeadline);
 
-      // 8s check: nudge signaling or ICE restart if still waiting
+      // 3.5s early recovery nudge: resend pending offer or pull offer if handshake hasn't completed
       const reofferTimer = window.setTimeout(() => {
         peerReofferTimersRef.current.delete(remoteTraderId);
         if (!inMeetingRef.current || peersRef.current.get(remoteTraderId) !== pc) return;
@@ -1266,17 +1275,32 @@ export function MeetingProvider({
         }
         const myId = session?.sub || '';
         if (myId > remoteTraderId && !pc.remoteDescription) {
+          lastReofferReqAtRef.current.set(remoteTraderId, Date.now());
           sendWsMessage({
             type: 'meeting:rtc_reoffer_request',
             payload: { targetTraderId: remoteTraderId, meetingType: activeMeetingTypeRef.current },
           });
+        } else if (myId < remoteTraderId && !pc.remoteDescription) {
+          if (pc.signalingState === 'have-local-offer' && pc.localDescription) {
+            lastOfferSentAtRef.current.set(remoteTraderId, Date.now());
+            sendWsMessage({
+              type: 'meeting:rtc_offer',
+              payload: {
+                targetTraderId: remoteTraderId,
+                meetingType: activeMeetingTypeRef.current,
+                sdp: pc.localDescription,
+              },
+            });
+          } else if (pc.signalingState === 'stable') {
+            void renegotiatePeer(remoteTraderId, pc);
+          }
         } else if (myId < remoteTraderId) {
           void triggerPeerIceRestart(remoteTraderId, pc);
         }
-      }, 8000);
+      }, 3500);
       peerReofferTimersRef.current.set(remoteTraderId, reofferTimer);
 
-      // 20s hard deadline: never leave call silently stuck on CONNECTING... forever
+      // 25s hard deadline: never leave call silently stuck on CONNECTING... forever
       const deadlineTimer = window.setTimeout(() => {
         peerDeadlineTimersRef.current.delete(remoteTraderId);
         if (!inMeetingRef.current || peersRef.current.get(remoteTraderId) !== pc) return;
@@ -1285,10 +1309,10 @@ export function MeetingProvider({
         }
         const noSdpYet = !pc.remoteDescription;
         const msg = noSdpYet
-          ? 'Signaling handshake timed out after 20s (peer offer/answer did not complete).'
+          ? 'Signaling handshake timed out after 25s (peer offer/answer did not complete).'
           : turnConfiguredRef.current
-          ? 'WebRTC ICE connection timed out after 20s (firewall or TURN relay unreachable).'
-          : 'Peer ICE connection timed out after 20s (STUN only — configure TURN relay for cross-network/mobile NAT calls).';
+          ? 'WebRTC ICE connection timed out after 25s (firewall or TURN relay unreachable).'
+          : 'Peer ICE connection timed out after 25s (cross-network NAT prevented direct P2P media).';
         lastConnectionErrorRef.current = msg;
         peerTimedOutRef.current = true;
         setPeerTimedOut(true);
@@ -1309,10 +1333,10 @@ export function MeetingProvider({
           peerState: pc.connectionState,
           detail: `signaling=${pc.signalingState} gathering=${pc.iceGatheringState}`,
         });
-      }, 20000);
+      }, 25000);
       peerDeadlineTimersRef.current.set(remoteTraderId, deadlineTimer);
     },
-    [recomputeRoomConnectionStatus, reportCallDiagnostic, sendWsMessage, session?.sub, triggerPeerIceRestart]
+    [recomputeRoomConnectionStatus, renegotiatePeer, reportCallDiagnostic, sendWsMessage, session?.sub, triggerPeerIceRestart]
   );
 
   const ensurePeerConnection = useCallback(
@@ -1574,8 +1598,23 @@ export function MeetingProvider({
       if (type === 'meeting:rtc_reoffer_request') {
         const pc = peersRef.current.get(fromId);
         if (pc && pc.connectionState !== 'connected' && pc.connectionState !== 'closed') {
-          if (pc.signalingState === 'stable') {
-            await triggerPeerIceRestart(fromId, pc);
+          if (pc.signalingState === 'have-local-offer' && pc.localDescription) {
+            // Re-send pending offer immediately (previously dropped silently!)
+            lastOfferSentAtRef.current.set(fromId, Date.now());
+            sendWsMessage({
+              type: 'meeting:rtc_offer',
+              payload: {
+                targetTraderId: fromId,
+                meetingType: activeMeetingTypeRef.current,
+                sdp: pc.localDescription,
+              },
+            });
+          } else if (pc.signalingState === 'stable') {
+            if (!pc.remoteDescription) {
+              await renegotiatePeer(fromId, pc);
+            } else {
+              await triggerPeerIceRestart(fromId, pc);
+            }
           }
         } else if (myId < fromId) {
           const freshPc = ensurePeerConnection(fromId);
@@ -1586,8 +1625,30 @@ export function MeetingProvider({
 
       if (type === 'meeting:rtc_peer_unavailable') {
         const unavailableId = String(payload?.targetTraderId || fromId);
-        if (peersRef.current.has(unavailableId)) {
-          lastConnectionErrorRef.current = 'Remote participant exited or is temporarily unavailable.';
+        const pc = peersRef.current.get(unavailableId);
+        if (pc && pc.connectionState !== 'connected' && pc.connectionState !== 'closed' && !pc.remoteDescription) {
+          const tries = peerUnavailableRetriesRef.current.get(unavailableId) || 0;
+          if (tries < 4) {
+            peerUnavailableRetriesRef.current.set(unavailableId, tries + 1);
+            window.setTimeout(() => {
+              if (!inMeetingRef.current || peersRef.current.get(unavailableId) !== pc || pc.remoteDescription) return;
+              if (pc.signalingState === 'have-local-offer' && pc.localDescription) {
+                lastOfferSentAtRef.current.set(unavailableId, Date.now());
+                sendWsMessage({
+                  type: 'meeting:rtc_offer',
+                  payload: {
+                    targetTraderId: unavailableId,
+                    meetingType: activeMeetingTypeRef.current,
+                    sdp: pc.localDescription,
+                  },
+                });
+              } else if (pc.signalingState === 'stable' && myId < unavailableId) {
+                void renegotiatePeer(unavailableId, pc);
+              }
+            }, 1500);
+          } else {
+            lastConnectionErrorRef.current = 'Remote participant exited or is temporarily unavailable.';
+          }
         }
         return;
       }
@@ -1736,8 +1797,8 @@ export function MeetingProvider({
         }
 
         const existingPc = peersRef.current.get(remoteId);
+        const isOfferer = myId < remoteId;
         if (!existingPc || existingPc.connectionState === 'closed') {
-          const isOfferer = myId < remoteId;
           const pc = ensurePeerConnection(remoteId, { skipLocalTracksBeforeOffer: !isOfferer });
           // Deterministic tie-breaker: lexicographically smaller ID initiates offer; Perfect Negotiation resolves any glare
           if (isOfferer && pc.signalingState === 'stable' && !makingOfferRef.current.get(remoteId)) {
@@ -1749,6 +1810,7 @@ export function MeetingProvider({
                 offerToReceiveVideo: wantVideo,
               });
               await setSafeLocalDescription(pc, offer);
+              lastOfferSentAtRef.current.set(remoteId, Date.now());
               sendWsMessage({
                 type: 'meeting:rtc_offer',
                 payload: {
@@ -1761,6 +1823,31 @@ export function MeetingProvider({
               lastConnectionErrorRef.current = err instanceof Error ? err.message : 'Offer creation failed';
             } finally {
               makingOfferRef.current.set(remoteId, false);
+            }
+          }
+        } else if (!existingPc.remoteDescription && existingPc.connectionState !== 'connected') {
+          const nowMs = Date.now();
+          if (isOfferer && existingPc.signalingState === 'have-local-offer' && existingPc.localDescription) {
+            const lastSent = lastOfferSentAtRef.current.get(remoteId) || 0;
+            if (nowMs - lastSent > 1500) {
+              lastOfferSentAtRef.current.set(remoteId, nowMs);
+              sendWsMessage({
+                type: 'meeting:rtc_offer',
+                payload: {
+                  targetTraderId: remoteId,
+                  meetingType: activeMeetingTypeRef.current,
+                  sdp: existingPc.localDescription,
+                },
+              });
+            }
+          } else if (!isOfferer) {
+            const lastReq = lastReofferReqAtRef.current.get(remoteId) || 0;
+            if (nowMs - lastReq > 2000) {
+              lastReofferReqAtRef.current.set(remoteId, nowMs);
+              sendWsMessage({
+                type: 'meeting:rtc_reoffer_request',
+                payload: { targetTraderId: remoteId, meetingType: activeMeetingTypeRef.current },
+              });
             }
           }
         }
@@ -1938,8 +2025,11 @@ export function MeetingProvider({
           connectionStatus: currentStatus,
         },
       });
+      if (meetingRef.current) {
+        void syncPeersWithParticipants(meetingRef.current);
+      }
     }
-  }, [recomputeRoomConnectionStatus, sendWsMessage, wsConnected]);
+  }, [recomputeRoomConnectionStatus, sendWsMessage, syncPeersWithParticipants, wsConnected]);
 
   const refreshMicDiagnostics = useCallback(async (): Promise<MicDiagnostics> => {
     const secureContext = typeof window !== 'undefined' ? Boolean(window.isSecureContext) : true;

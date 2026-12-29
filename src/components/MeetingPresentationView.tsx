@@ -817,20 +817,11 @@ export default function MeetingPresentationView({
               >
                 {rtcStats.lastConnectionError || 'NONE'}
               </div>
-              <div className={rtcStats.turnConfigured ? 'text-[#00D68F]' : 'text-[#F5D76E]'}>
-                TURN: {rtcStats.turnConfigured ? 'CONFIGURED' : 'NOT CONFIGURED'}
+              <div className={rtcStats.turnConfigured ? 'text-[#00D68F]' : 'text-[#A6A6A6]'}>
+                Network: {rtcStats.turnConfigured ? 'TURN Relay Active' : 'Direct P2P (STUN)'}
               </div>
             </div>
           </div>
-
-          {!rtcStats.turnConfigured && (
-            <div className="rounded-lg border border-[#D4AF37]/40 bg-[#1A1508] px-3 py-2 text-[11px] font-mono text-[#F5D76E] flex items-center gap-2">
-              <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-[#D4AF37]" />
-              <span>
-                STUN-only mode: no TURN relay server is configured on this deployment. Calls across mobile data / strict NAT may fail to transmit audio until TURN credentials are configured.
-              </span>
-            </div>
-          )}
 
           {/* Explicit Failure / Diagnostic Banner with Retry */}
           {(callLifecycleStage === 'FAILED' || roomConnectionStatus === 'FAILED') && (
