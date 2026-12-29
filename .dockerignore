@@ -1,0 +1,17 @@
+node_modules
+dist
+build
+coverage
+.data
+uploads
+.git
+.env
+.env.local
+.env.*.local
+*.log
+desktop/dist
+desktop/node_modules
+desktop/server-bundle
+android-apk
+AH_TRADING_WINDOWS
+release-downloads

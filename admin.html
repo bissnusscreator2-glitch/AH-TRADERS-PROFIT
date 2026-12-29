@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AH TRADING — Master Admin Panel</title>
+    <meta
+      name="description"
+      content="AH TRADING Dedicated Master Administration Control Panel — Authorized Staff & Super Admin Access Only"
+    />
+    <meta name="robots" content="noindex, nofollow" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <script>
+      (function () {
+        try {
+          var builtins = {
+            dark: { isDark: true, tokens: { bgPrimary: '#050505', bgSecondary: '#0D0D0D', bgSidebar: '#0A0A0C', bgHeader: '#0B0B0D', bgCard: '#111111', bgInput: '#050505', borderColor: '#302719', accentPrimary: '#D4AF37', accentSecondary: '#F5D76E', textPrimary: '#F5F5F5', textSecondary: '#A6A6A6', headingColor: '#F5D76E', buttonPrimaryBg: '#D4AF37', buttonPrimaryText: '#050505', successColor: '#00D68F', warningColor: '#F59E0B', errorColor: '#FF4D5A' } },
+            black: { isDark: true, tokens: { bgPrimary: '#000000', bgSecondary: '#050505', bgSidebar: '#030303', bgHeader: '#050505', bgCard: '#0A0A0A', bgInput: '#000000', borderColor: '#262626', accentPrimary: '#FFFFFF', accentSecondary: '#D4AF37', textPrimary: '#FAFAFA', textSecondary: '#A1A1AA', headingColor: '#FFFFFF', buttonPrimaryBg: '#FFFFFF', buttonPrimaryText: '#000000', successColor: '#00D68F', warningColor: '#FBBF24', errorColor: '#FF4D5A' } },
+            light: { isDark: false, tokens: { bgPrimary: '#F5F6F8', bgSecondary: '#FFFFFF', bgSidebar: '#FFFFFF', bgHeader: '#FFFFFF', bgCard: '#FFFFFF', bgInput: '#F9FAFB', borderColor: '#D6D9E0', accentPrimary: '#B8860B', accentSecondary: '#926800', textPrimary: '#111827', textSecondary: '#4B5563', headingColor: '#111827', buttonPrimaryBg: '#111827', buttonPrimaryText: '#FFFFFF', successColor: '#059669', warningColor: '#D97706', errorColor: '#DC2626' } },
+            pink: { isDark: false, tokens: { bgPrimary: '#FFF1F5', bgSecondary: '#FFFFFF', bgSidebar: '#FFE4EC', bgHeader: '#FFF5F7', bgCard: '#FFFFFF', bgInput: '#FFF8FA', borderColor: '#F9A8D4', accentPrimary: '#BE185D', accentSecondary: '#9D174D', textPrimary: '#3B0A22', textSecondary: '#831843', headingColor: '#831843', buttonPrimaryBg: '#BE185D', buttonPrimaryText: '#FFFFFF', successColor: '#059669', warningColor: '#D97706', errorColor: '#E11D48' } },
+            blue: { isDark: true, tokens: { bgPrimary: '#060C1A', bgSecondary: '#0C152B', bgSidebar: '#091124', bgHeader: '#0B1326', bgCard: '#101B36', bgInput: '#070E1F', borderColor: '#1E3A5F', accentPrimary: '#38BDF8', accentSecondary: '#60A5FA', textPrimary: '#F0F9FF', textSecondary: '#94A3B8', headingColor: '#7DD3FC', buttonPrimaryBg: '#0369A1', buttonPrimaryText: '#FFFFFF', successColor: '#00D68F', warningColor: '#FBBF24', errorColor: '#FF4D5A' } },
+            green: { isDark: true, tokens: { bgPrimary: '#04110D', bgSecondary: '#071B15', bgSidebar: '#051510', bgHeader: '#061913', bgCard: '#0B241C', bgInput: '#04120E', borderColor: '#164E3D', accentPrimary: '#10B981', accentSecondary: '#34D399', textPrimary: '#ECFDF5', textSecondary: '#99B8AD', headingColor: '#6EE7B7', buttonPrimaryBg: '#10B981', buttonPrimaryText: '#042F2E', successColor: '#00D68F', warningColor: '#FBBF24', errorColor: '#FF4D5A' } },
+            purple: { isDark: true, tokens: { bgPrimary: '#0C0717', bgSecondary: '#140C26', bgSidebar: '#10091E', bgHeader: '#130B24', bgCard: '#1C1233', bgInput: '#0D0819', borderColor: '#3B2667', accentPrimary: '#A855F7', accentSecondary: '#C084FC', textPrimary: '#FAF5FF', textSecondary: '#B3A4C8', headingColor: '#D8B4FE', buttonPrimaryBg: '#9333EA', buttonPrimaryText: '#FFFFFF', successColor: '#00D68F', warningColor: '#FBBF24', errorColor: '#FF4D5A' } }
+          };
+          var savedMode = localStorage.getItem('ah_trading_theme_mode_v1');
+          var themeId = localStorage.getItem('ah_user_app_theme_id_v1') || (savedMode === 'light' ? 'light' : 'dark');
+          var preset = builtins[themeId];
+          if (!preset) {
+            var rawCustom = localStorage.getItem('ah_user_custom_themes_v1');
+            if (rawCustom) {
+              var list = JSON.parse(rawCustom);
+              if (Array.isArray(list)) {
+                for (var i = 0; i < list.length; i++) {
+                  if (list[i] && list[i].id === themeId && list[i].tokens) { preset = list[i]; break; }
+                }
+              }
+            }
+          }
+          if (!preset) {
+            themeId = savedMode === 'light' ? 'light' : 'dark';
+            preset = builtins[themeId];
+          }
+          var mode = preset.isDark ? 'dark' : 'light';
+          var tk = preset.tokens;
+          var root = document.documentElement;
+          root.setAttribute('data-theme', mode);
+          root.setAttribute('data-user-theme', themeId);
+          root.classList.add(mode);
+          root.classList.remove(mode === 'light' ? 'dark' : 'light');
+          root.style.colorScheme = mode;
+          root.style.backgroundColor = tk.bgPrimary;
+          var map = {
+            '--ah-bg-primary': tk.bgPrimary, '--ah-bg-secondary': tk.bgSecondary, '--ah-bg-sidebar': tk.bgSidebar,
+            '--ah-bg-header': tk.bgHeader, '--ah-bg-card': tk.bgCard, '--ah-bg-input': tk.bgInput,
+            '--ah-border': tk.borderColor, '--ah-accent': tk.accentPrimary, '--ah-accent-2': tk.accentSecondary,
+            '--ah-text': tk.textPrimary, '--ah-text-muted': tk.textSecondary, '--ah-heading': tk.headingColor,
+            '--ah-btn-bg': tk.buttonPrimaryBg, '--ah-btn-text': tk.buttonPrimaryText,
+            '--ah-success': tk.successColor, '--ah-warning': tk.warningColor, '--ah-error': tk.errorColor
+          };
+          for (var k in map) { if (map[k]) root.style.setProperty(k, map[k]); }
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body class="bg-[#050505] text-[#F5F5F5] antialiased">
+    <div id="admin-root"></div>
+    <script type="module" src="/src/admin/main.tsx"></script>
+  </body>
+</html>

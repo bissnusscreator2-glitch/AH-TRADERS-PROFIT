@@ -1,0 +1,31 @@
+# Render Blueprint for AH TRADING full-stack Node + Express + WebSocket + Vite SPA
+services:
+  - type: web
+    name: ah-trading
+    runtime: node
+    plan: starter
+    buildCommand: bun install --frozen-lockfile && bun run build
+    startCommand: node server.ts
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_VERSION
+        value: "22.24.0"
+      - key: NODE_ENV
+        value: production
+      - key: AH_DEPLOYMENT_MODE
+        value: PRODUCTION
+      - key: PORT
+        value: "3000"
+      - key: AH_DATA_DIR
+        value: /var/data/ah-trading
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: ADMIN_PASSCODE
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: APP_URL
+        sync: false
+      - key: CANONICAL_BACKEND_URL
+        sync: false

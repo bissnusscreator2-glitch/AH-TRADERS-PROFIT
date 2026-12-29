@@ -1,0 +1,20 @@
+# AH TRADING — Portable Windows Desktop Application Installation Guide
+
+Thank you for using **AH TRADING** — Institutional Crypto, Forex, Gold (XAUUSD) & Indices Trading Terminal.
+
+## Package Included
+- **AH-TRADING-PORTABLE.zip** — Standalone Windows x64 portable package containing `AH.exe` directly at the archive root, along with `resources/`, `locales/`, and all required Electron/Chromium runtime DLLs.
+
+## Installation & Launch Instructions
+1. Extract **AH-TRADING-PORTABLE.zip** into any ordinary Windows folder (e.g. `C:\AH-TRADING` or your Desktop).
+2. Open the extracted folder.
+3. Double-click **AH.exe** to launch AH TRADING.
+4. No separate installation of Chrome, Edge, Node.js, or Python is required.
+
+## Data Persistence
+- User configurations, paper trading state, and custom workspace layouts are stored persistently under `%APPDATA%\AH TRADING\ah-data`.
+- Closing and reopening the application preserves all your data securely.
+
+## System Requirements
+- Windows 10 or Windows 11 (64-bit)
+- Internet connection for real-time market data feeds and AI analysis.

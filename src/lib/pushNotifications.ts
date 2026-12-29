@@ -1,0 +1,254 @@
+import { apiFetch, getSessionToken } from './api';
+import {
+  loadRingtoneSettings,
+  saveRingtoneSettings,
+  type NotificationCategoryKey,
+  type RingtoneId,
+  type RingtoneSettings,
+} from './ringtoneEngine';
+
+export interface PushStatusState {
+  supported: boolean;
+  permission: NotificationPermission | 'unsupported';
+  subscribed: boolean;
+  endpoint: string | null;
+  vapidConfigured: boolean;
+  error: string | null;
+}
+
+function urlBase64ToUint8Array(base64String: string): Uint8Array {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = window.atob(base64);
+  const outputArray = new Uint8Array(rawData.length);
+  for (let i = 0; i < rawData.length; ++i) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
+async function waitForActiveSwRegistration(timeoutMs = 5000): Promise<ServiceWorkerRegistration | null> {
+  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return null;
+  try {
+    const existing = await navigator.serviceWorker.getRegistration();
+    if (existing?.active) return existing;
+    const ready = await Promise.race([
+      navigator.serviceWorker.ready,
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+    ]);
+    return ready || existing || null;
+  } catch {
+    return null;
+  }
+}
+
+export function isWebPushSupported(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    'serviceWorker' in navigator &&
+    'PushManager' in window &&
+    'Notification' in window
+  );
+}
+
+export async function getPushStatusState(): Promise<PushStatusState> {
+  if (!isWebPushSupported()) {
+    return {
+      supported: false,
+      permission: 'unsupported',
+      subscribed: false,
+      endpoint: null,
+      vapidConfigured: false,
+      error: null,
+    };
+  }
+  let subscribed = false;
+  let endpoint: string | null = null;
+  let vapidConfigured = false;
+  try {
+    const reg = await waitForActiveSwRegistration(1500);
+    const sub = reg ? await reg.pushManager.getSubscription() : null;
+    if (sub) {
+      subscribed = true;
+      endpoint = sub.endpoint;
+    }
+  } catch {
+    // ignore SW read error
+  }
+  try {
+    const keyRes = await fetch('/api/push/vapid-public-key');
+    if (keyRes.ok) {
+      const data = (await keyRes.json()) as { publicKey?: string };
+      vapidConfigured = Boolean(data?.publicKey);
+    }
+  } catch {
+    // ignore network failure
+  }
+  return {
+    supported: true,
+    permission: Notification.permission,
+    subscribed,
+    endpoint,
+    vapidConfigured,
+    error: null,
+  };
+}
+
+export async function enableBackgroundWebPush(): Promise<PushStatusState> {
+  if (!isWebPushSupported()) {
+    return {
+      supported: false,
+      permission: 'unsupported',
+      subscribed: false,
+      endpoint: null,
+      vapidConfigured: false,
+      error: 'Web Push notifications are not supported in this browser.',
+    };
+  }
+
+  let permission = Notification.permission;
+  if (permission === 'default') {
+    permission = await Notification.requestPermission();
+  }
+  if (permission !== 'granted') {
+    return {
+      supported: true,
+      permission,
+      subscribed: false,
+      endpoint: null,
+      vapidConfigured: true,
+      error:
+        permission === 'denied'
+          ? 'Notifications blocked in browser settings. Enable Notifications for this site.'
+          : 'Notification permission was dismissed.',
+    };
+  }
+
+  const reg = await waitForActiveSwRegistration(6000);
+  if (!reg) {
+    return {
+      supported: true,
+      permission,
+      subscribed: false,
+      endpoint: null,
+      vapidConfigured: false,
+      error: 'Service worker not ready yet. Reload the app once and try again.',
+    };
+  }
+
+  const keyRes = await fetch('/api/push/vapid-public-key');
+  const keyData = (await keyRes.json()) as { ok?: boolean; publicKey?: string; error?: string };
+  if (!keyRes.ok || !keyData.publicKey) {
+    return {
+      supported: true,
+      permission,
+      subscribed: false,
+      endpoint: null,
+      vapidConfigured: false,
+      error: keyData.error || 'Push server VAPID public key is unavailable.',
+    };
+  }
+
+  let sub = await reg.pushManager.getSubscription();
+  if (!sub) {
+    sub = await reg.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: urlBase64ToUint8Array(keyData.publicKey) as BufferSource,
+    });
+  }
+
+  if (getSessionToken()) {
+    await apiFetch('/api/push/subscribe', {
+      method: 'POST',
+      body: JSON.stringify({
+        subscription: sub.toJSON(),
+        preferences: loadRingtoneSettings(),
+      }),
+    });
+  }
+
+  return {
+    supported: true,
+    permission,
+    subscribed: true,
+    endpoint: sub.endpoint,
+    vapidConfigured: true,
+    error: null,
+  };
+}
+
+export async function disableBackgroundWebPush(): Promise<PushStatusState> {
+  if (!isWebPushSupported()) return getPushStatusState();
+  try {
+    const reg = await waitForActiveSwRegistration(2500);
+    const sub = reg ? await reg.pushManager.getSubscription() : null;
+    if (sub) {
+      const endpoint = sub.endpoint;
+      await sub.unsubscribe().catch(() => false);
+      if (getSessionToken()) {
+        await apiFetch('/api/push/unsubscribe', {
+          method: 'POST',
+          body: JSON.stringify({ endpoint }),
+        }).catch(() => undefined);
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return getPushStatusState();
+}
+
+export async function syncPushPreferencesToServer(patch: Partial<RingtoneSettings>): Promise<RingtoneSettings> {
+  const saved = saveRingtoneSettings(patch);
+  if (getSessionToken()) {
+    await apiFetch('/api/push/preferences', {
+      method: 'PATCH',
+      body: JSON.stringify({
+        callRingtoneId: saved.callRingtoneId,
+        messageToneId: saved.messageToneId,
+        volume: saved.volume,
+        muted: saved.muted,
+        categories: saved.categories,
+      }),
+    }).catch(() => undefined);
+  }
+  return saved;
+}
+
+export async function hydratePushPreferencesFromServer(): Promise<RingtoneSettings> {
+  const local = loadRingtoneSettings();
+  if (!getSessionToken()) return local;
+  try {
+    const res = await apiFetch<{
+      ok?: boolean;
+      preferences?: {
+        callRingtoneId?: RingtoneId;
+        messageToneId?: RingtoneId;
+        volume?: number;
+        muted?: boolean;
+        categories?: Partial<Record<NotificationCategoryKey, boolean>>;
+      };
+    }>('/api/push/preferences');
+    if (res?.preferences) {
+      return saveRingtoneSettings({
+        ...(res.preferences.callRingtoneId ? { callRingtoneId: res.preferences.callRingtoneId } : {}),
+        ...(res.preferences.messageToneId ? { messageToneId: res.preferences.messageToneId } : {}),
+        ...(typeof res.preferences.volume === 'number' ? { volume: res.preferences.volume } : {}),
+        ...(typeof res.preferences.muted === 'boolean' ? { muted: res.preferences.muted } : {}),
+        ...(res.preferences.categories
+          ? { categories: { ...local.categories, ...res.preferences.categories } }
+          : {}),
+      });
+    }
+  } catch {
+    // keep local prefs offline
+  }
+  return local;
+}
+
+export async function sendTestPushNotification(): Promise<{ ok: boolean; sent: number; message?: string }> {
+  return apiFetch<{ ok: boolean; sent: number; message?: string }>('/api/push/test', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}

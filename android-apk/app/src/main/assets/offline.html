@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AH.PROFIT — Reconnecting</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100vh;
+      background: radial-gradient(circle at top, #1b1406 0%, #050505 60%);
+      color: #f5f5f5;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }
+    .card {
+      width: 100%;
+      max-width: 380px;
+      border-radius: 18px;
+      border: 1px solid rgba(212, 175, 55, 0.45);
+      background: rgba(11, 10, 7, 0.96);
+      padding: 28px 24px;
+      text-align: center;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+    }
+    .badge {
+      display: inline-block;
+      font-size: 11px;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+      color: #d4af37;
+      font-weight: 700;
+      margin-bottom: 10px;
+    }
+    h1 {
+      font-size: 22px;
+      color: #f5d76e;
+      margin-bottom: 10px;
+    }
+    p {
+      font-size: 13px;
+      line-height: 1.55;
+      color: #a89b74;
+      margin-bottom: 22px;
+    }
+    button {
+      width: 100%;
+      height: 46px;
+      border: 0;
+      border-radius: 12px;
+      background: linear-gradient(90deg, #d4af37, #f5d76e);
+      color: #050505;
+      font-weight: 700;
+      font-size: 14px;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">AH.PROFIT MOBILE</div>
+    <h1>Connection Interrupted</h1>
+    <p>Check your mobile data or Wi-Fi connection and tap Retry to resume live trading, charts, and calls.</p>
+    <button type="button" onclick="if (window.AHProfitBridge) { window.AHProfitBridge.reloadLive(); } else { location.reload(); }">
+      Retry Connection
+    </button>
+  </div>
+</body>
+</html>
